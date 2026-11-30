@@ -18,8 +18,11 @@ pub struct Devices {
     pub pointer: Option<(usize, usize)>,
     size: (usize, usize),
     keyboard: Keyboard,
+    polls_until_scan: u8,
 }
 struct Device {
+    index: u16,
+    connected: bool,
     file: File,
     pressed: BTreeSet<u16>,
     x: Option<(i32, i32)>,
@@ -28,30 +31,8 @@ struct Device {
 
 impl Devices {
     pub fn open(width: usize, height: usize, vt: &Vt) -> io::Result<Self> {
-        let mut devices = Vec::new();
-        for index in 0..256 {
-            let file = match File::open(&format!("/dev/input/event{index}"), NONBLOCK) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let x = axis_range(&file, 0);
-            let y = axis_range(&file, 1);
-            devices.push(Device {
-                file,
-                pressed: BTreeSet::new(),
-                x,
-                y,
-            });
-        }
-        if devices.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no evdev input devices",
-            ));
-        }
-        Ok(Self {
-            devices,
+        let mut devices = Self {
+            devices: Vec::new(),
             pointer: None,
             size: (width, height),
             keyboard: Keyboard {
@@ -60,7 +41,41 @@ impl Devices {
                 accent: None,
                 compose_next: false,
             },
-        })
+            polls_until_scan: 50,
+        };
+        devices.scan();
+        Ok(devices)
+    }
+
+    fn scan(&mut self) {
+        let Ok(directory) = File::open("/dev/input", io::DIRECTORY) else {
+            return;
+        };
+        let _ = directory.directory_entries(|name| {
+            let Some(index) = name
+                .strip_prefix(b"event")
+                .and_then(|suffix| core::str::from_utf8(suffix).ok())
+                .and_then(|suffix| suffix.parse::<u16>().ok())
+            else {
+                return;
+            };
+            if self.devices.iter().any(|device| device.index == index) {
+                return;
+            }
+            let Ok(file) = File::open(&format!("/dev/input/event{index}"), NONBLOCK) else {
+                return;
+            };
+            let x = axis_range(&file, 0);
+            let y = axis_range(&file, 1);
+            self.devices.push(Device {
+                index,
+                connected: true,
+                file,
+                pressed: BTreeSet::new(),
+                x,
+                y,
+            });
+        });
     }
 
     pub fn poll(
@@ -72,10 +87,24 @@ impl Devices {
     ) {
         // Linux aarch64 and x86_64 use the same 24-byte input_event layout.
         let mut bytes = [0u8; 24 * 32];
+        if self.polls_until_scan == 0 {
+            self.scan();
+            self.polls_until_scan = 50;
+        }
+        self.polls_until_scan -= 1;
         for device in &mut self.devices {
             for _ in 0..8 {
-                let Ok(size) = device.file.read(&mut bytes) else {
-                    break;
+                let size = match device.file.read(&mut bytes) {
+                    Ok(size) => size,
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::NotFound {
+                            device.connected = false;
+                            if active {
+                                handle(Event::Select(false), self.pointer);
+                            }
+                        }
+                        break;
+                    }
                 };
                 if size == 0 {
                     break;
@@ -132,6 +161,7 @@ impl Devices {
                 }
             }
         }
+        self.devices.retain(|device| device.connected);
     }
 }
 struct Keyboard {

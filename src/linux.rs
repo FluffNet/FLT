@@ -293,7 +293,7 @@ enum DisplayTarget {
 pub struct Display {
     target: DisplayTarget,
     bytes: Vec<u8>,
-    painted_rows: Vec<Vec<(char, u32, u32, bool)>>,
+    painted_rows: Vec<Vec<(char, [char; 3], u32, u32, bool)>>,
     pub width: usize,
     pub height: usize,
 }
@@ -425,21 +425,26 @@ impl Display {
                     if pointer == Some(index) {
                         bg = 0x545454;
                     }
-                    (cell.ch, fg, bg, cell.bold)
+                    (cell.ch, cell.marks, fg, bg, cell.bold)
                 })
                 .collect();
             if cells == self.painted_rows[y] {
                 continue;
             }
-            for (x, &(ch, fg, bg, bold)) in cells.iter().enumerate() {
+            for (x, &(ch, marks, fg, bg, bold)) in cells.iter().enumerate() {
                 let fg = self.pixel(fg);
                 let bg = self.pixel(bg);
                 for dy in 0..font.height {
                     for dx in 0..font.width {
                         let offset =
                             ((y * font.height + dy) * self.width + x * font.width + dx) * 4;
-                        let set =
-                            font.bit(ch, dx, dy) || bold && dx > 0 && font.bit(ch, dx - 1, dy);
+                        let set = font.bit(ch, dx, dy)
+                            || bold && dx > 0 && font.bit(ch, dx - 1, dy)
+                            || marks.iter().any(|mark| {
+                                *mark != '\0'
+                                    && font.glyphs.contains_key(mark)
+                                    && font.bit(*mark, dx, dy)
+                            });
                         self.bytes[offset..offset + 4].copy_from_slice(if set { &fg } else { &bg });
                     }
                 }
@@ -564,4 +569,21 @@ pub fn axis_range(file: &File, code: u16) -> Option<(i32, i32)> {
     let mut info = [0i32; 6];
     read_ioctl(file, 0x80184540 + usize::from(code), &mut info).ok()?;
     (info[1] < info[2]).then_some((info[1], info[2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLIPBOARD_LIMIT, Clipboard};
+    use crate::os::ErrorKind;
+
+    #[test]
+    fn rejects_empty_or_over_limit_clipboards_before_allocation() {
+        assert_eq!(CLIPBOARD_LIMIT, 100 * 1024 * 1024);
+        for size in [0, CLIPBOARD_LIMIT + 1, usize::MAX] {
+            match Clipboard::allocate(size) {
+                Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidInput),
+                Ok(_) => panic!("accepted out-of-bounds clipboard size"),
+            }
+        }
+    }
 }

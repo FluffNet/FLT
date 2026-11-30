@@ -24,6 +24,7 @@ mod nr {
     pub const PRCTL: usize = 157;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
+    pub const GETDENTS64: usize = 217;
     pub const DUP3: usize = 292;
 }
 
@@ -32,6 +33,7 @@ mod nr {
     pub const DUP3: usize = 24;
     pub const IOCTL: usize = 29;
     pub const OPENAT: usize = 56;
+    pub const GETDENTS64: usize = 61;
     pub const CLOSE: usize = 57;
     pub const SEEK: usize = 62;
     pub const READ: usize = 63;
@@ -147,6 +149,10 @@ fn call(nr: usize, args: [usize; 6], message: &'static str) -> Result<usize> {
 pub const RDWR: usize = 2;
 pub const NOCTTY: usize = 0o400;
 pub const NONBLOCK: usize = 0o4000;
+#[cfg(target_arch = "x86_64")]
+pub const DIRECTORY: usize = 0o200000;
+#[cfg(target_arch = "aarch64")]
+pub const DIRECTORY: usize = 0o40000;
 
 pub struct File(usize);
 impl File {
@@ -161,6 +167,32 @@ impl File {
             "open",
         )
         .map(Self)
+    }
+
+    pub fn directory_entries(&self, mut visit: impl FnMut(&[u8])) -> Result<()> {
+        let mut bytes = [0u8; 4096];
+        loop {
+            let count = call(
+                nr::GETDENTS64,
+                [self.0, bytes.as_mut_ptr() as usize, bytes.len(), 0, 0, 0],
+                "read directory",
+            )?;
+            if count == 0 {
+                return Ok(());
+            }
+            let mut offset = 0;
+            while offset + 19 < count {
+                let length = u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]) as usize;
+                if length <= 19 || offset + length > count {
+                    return Err(Error::new(ErrorKind::Other, "invalid directory record"));
+                }
+                let name = &bytes[offset + 19..offset + length];
+                if let Some(end) = name.iter().position(|&byte| byte == 0) {
+                    visit(&name[..end]);
+                }
+                offset += length;
+            }
+        }
     }
 
     pub fn read(&mut self, dest: &mut [u8]) -> Result<usize> {
@@ -436,4 +468,19 @@ pub unsafe fn args(
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "argument is not UTF-8"))?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerates_linux_device_directory() {
+        let directory = File::open("/dev", DIRECTORY).unwrap();
+        let mut null = false;
+        directory
+            .directory_entries(|name| null |= name == b"null")
+            .unwrap();
+        assert!(null);
+    }
 }

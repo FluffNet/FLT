@@ -16,6 +16,7 @@ mod os;
 #[cfg(all(not(test), target_os = "none"))]
 mod runtime;
 mod terminal;
+mod unicode;
 
 #[cfg(all(
     not(test),

@@ -2,7 +2,7 @@
 
 Based on [KMSCON](https://github.com/kmscon/kmscon). FLT is an independent Rust implementation of a local Linux virtual console for Fluff Linux and Fluff Linux Server.
 
-FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses the kernel console font and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
+FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input and detects newly connected input devices, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses the kernel console font and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
 
 The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
@@ -32,4 +32,4 @@ The optional systemd template expects the binary at `/usr/bin/flt`. It starts a 
 
 ## Current limits
 
-The current DRM backend drives one connected display using software rendering. FLT still needs multi-monitor and device hotplug support, broader Unicode rendering and terminal protocol coverage, and hardware tests across both architectures. Keep it on a spare VT until those have been validated.
+The current DRM backend drives one connected display using software rendering. FLT still needs multi-monitor support, broader font coverage and Unicode shaping and terminal protocol coverage, and hardware tests across both architectures. Keep it on a spare VT until those have been validated.

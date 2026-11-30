@@ -8,9 +8,11 @@ pub const PALETTE: [u32; 16] = [
 const DEFAULT_FG: u32 = PALETTE[7];
 const DEFAULT_BG: u32 = PALETTE[0];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
+    pub marks: [char; 3],
+    span: u8,
     pub fg: u32,
     pub bg: u32,
     pub bold: bool,
@@ -19,6 +21,8 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            marks: ['\0'; 3],
+            span: 1,
             fg: DEFAULT_FG,
             bg: DEFAULT_BG,
             bold: false,
@@ -52,7 +56,7 @@ impl Screen {
 enum Parser {
     Text,
     Escape,
-    Charset,
+    Charset(u8),
     Csi(Vec<u8>),
     String { escape: bool },
 }
@@ -69,6 +73,8 @@ pub struct Terminal {
     utf8_len: usize,
     utf8_expected: usize,
     style: Cell,
+    dec_charset: [bool; 2],
+    charset: usize,
     inverse: bool,
     pub cursor: bool,
     pub bracketed_paste: bool,
@@ -92,6 +98,8 @@ impl Terminal {
             utf8_len: 0,
             utf8_expected: 0,
             style: Cell::default(),
+            dec_charset: [false; 2],
+            charset: 0,
             inverse: false,
             cursor: true,
             bracketed_paste: false,
@@ -156,13 +164,24 @@ impl Terminal {
             } else {
                 self.cols
             };
-            let row = &self.viewport_row(y)[from..to];
+            let line = self.viewport_row(y);
+            let from = if line[from].span == 0 {
+                from.saturating_sub(1)
+            } else {
+                from
+            };
+            let row = &line[from..to];
             let len = row
                 .iter()
                 .rposition(|cell| cell.ch != ' ')
                 .map_or(0, |i| i + 1);
             for cell in &row[..len] {
-                visit(cell.ch);
+                if cell.span != 0 {
+                    visit(cell.ch);
+                    for mark in cell.marks.into_iter().filter(|&mark| mark != '\0') {
+                        visit(mark);
+                    }
+                }
             }
             if y != end / self.cols {
                 visit('\n');
@@ -218,17 +237,56 @@ impl Terminal {
     }
 
     fn print(&mut self, ch: char) {
-        if self.screen.wrapped {
+        let width = crate::unicode::width(ch);
+        if width == 0 {
+            let row = &mut self.screen.rows[self.screen.y];
+            let x = self.screen.x;
+            let Some(mut previous) = (if self.screen.wrapped {
+                Some(x)
+            } else {
+                x.checked_sub(1)
+            }) else {
+                return;
+            };
+            if row[previous].span == 0 {
+                previous = previous.saturating_sub(1);
+            }
+            if let Some(mark) = row[previous].marks.iter_mut().find(|mark| **mark == '\0') {
+                *mark = ch;
+            }
+            return;
+        }
+        let width = width.min(self.cols);
+        if self.screen.wrapped || (self.autowrap && self.screen.x + width > self.cols) {
             self.screen.x = 0;
             self.newline();
         }
-        let mut cell = self.blank();
+        let x = self.screen.x;
+        if x + width > self.cols {
+            return;
+        }
+        let blank = self.blank();
+        let mut cell = blank;
         cell.ch = ch;
-        self.screen.rows[self.screen.y][self.screen.x] = cell;
-        if self.screen.x + 1 == self.cols {
+        cell.span = width as u8;
+        let row = &mut self.screen.rows[self.screen.y];
+        for col in x..x + width {
+            if row[col].span == 0 && col > 0 {
+                row[col - 1] = blank;
+            }
+            if row[col].span == 2 && col + 1 < row.len() {
+                row[col + 1] = blank;
+            }
+        }
+        row[x] = cell;
+        if width == 2 {
+            row[x + 1] = Cell { span: 0, ..blank };
+        }
+        if x + width == self.cols {
+            self.screen.x = self.cols - 1;
             self.screen.wrapped = self.autowrap;
         } else {
-            self.screen.x += 1;
+            self.screen.x += width;
         }
     }
 
@@ -264,13 +322,18 @@ impl Terminal {
                 Parser::Escape => match byte {
                     b'[' => Parser::Csi(Vec::new()),
                     b']' | b'P' | b'^' | b'_' | b'X' => Parser::String { escape: false },
-                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => Parser::Charset,
+                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => Parser::Charset(byte),
                     _ => {
                         self.escape(byte);
                         Parser::Text
                     }
                 },
-                Parser::Charset => Parser::Text,
+                Parser::Charset(slot) => {
+                    if matches!(slot, b'(' | b')') {
+                        self.dec_charset[usize::from(slot == b')')] = byte == b'0';
+                    }
+                    Parser::Text
+                }
                 Parser::String { escape } => {
                     if byte == 7 || escape && byte == b'\\' {
                         Parser::Text
@@ -312,7 +375,13 @@ impl Terminal {
                 self.screen.x = 0;
                 self.screen.wrapped = false;
             }
-            0x20..=0x7e => self.print(byte as char),
+            14 => self.charset = 1,
+            15 => self.charset = 0,
+            0x20..=0x7e => self.print(if self.dec_charset[self.charset] {
+                dec_graphic(byte)
+            } else {
+                byte as char
+            }),
             0xc2..=0xf4 => {
                 self.utf8[0] = byte;
                 self.utf8_len = 1;
@@ -360,15 +429,30 @@ impl Terminal {
         {
             return;
         }
-        let args: Vec<usize> = params
-            .split(|byte| matches!(byte, b';' | b':'))
-            .map(|arg| {
-                core::str::from_utf8(arg)
-                    .ok()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(0) as usize
-            })
-            .collect();
+        let number = |arg: &[u8]| {
+            core::str::from_utf8(arg)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0) as usize
+        };
+        let mut args = Vec::new();
+        for group in params.split(|&byte| byte == b';') {
+            if command == b'm' && group.contains(&b':') {
+                let parts: Vec<_> = group.split(|&byte| byte == b':').map(number).collect();
+                match parts.as_slice() {
+                    [kind @ (38 | 48), 2, r, g, b] | [kind @ (38 | 48), 2, 0, r, g, b] => {
+                        args.extend([*kind, 2, *r, *g, *b]);
+                    }
+                    [kind @ (38 | 48), 5, value] => args.extend([*kind, 5, *value]),
+                    _ => {}
+                }
+            } else {
+                args.push(number(group));
+            }
+        }
+        if args.is_empty() {
+            return;
+        }
         let n = args[0].max(1);
         let (x, y) = (self.screen.x, self.screen.y);
         if private {
@@ -498,6 +582,16 @@ impl Terminal {
             b'c' => reply(b"\x1b[?1;2c"),
             _ => {}
         }
+        if matches!(command, b'J' | b'K' | b'@' | b'P' | b'X') {
+            let row = &mut self.screen.rows[y];
+            for col in 0..row.len() {
+                if row[col].span == 0 && (col == 0 || row[col - 1].span != 2)
+                    || row[col].span == 2 && (col + 1 == row.len() || row[col + 1].span != 0)
+                {
+                    row[col] = blank;
+                }
+            }
+        }
     }
 
     fn sgr(&mut self, args: &[usize]) {
@@ -549,6 +643,18 @@ impl Terminal {
     }
 }
 
+fn dec_graphic(byte: u8) -> char {
+    const SYMBOLS: [char; 32] = [
+        ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻',
+        '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+    ];
+    if byte >= b'_' {
+        SYMBOLS[(byte - b'_') as usize]
+    } else {
+        byte as char
+    }
+}
+
 fn indexed_color(index: usize) -> u32 {
     match index {
         0..=15 => PALETTE[index],
@@ -584,5 +690,103 @@ mod tests {
         let mut selection = String::new();
         terminal.selection_chars(|ch| selection.push(ch));
         assert_eq!(selection, "one\ntwo");
+    }
+
+    #[test]
+    fn split_utf8_and_csi_arrive_intact() {
+        let mut terminal = Terminal::new(8, 3);
+        let bytes = "\x1b[48;2;27;27;27mé\x1b[6n".as_bytes();
+        let mut reply = Vec::new();
+        for byte in bytes {
+            terminal.feed(core::slice::from_ref(byte), |part| {
+                reply.extend_from_slice(part)
+            });
+        }
+        let cell = terminal.viewport_row(0)[0];
+        assert_eq!(cell.ch, 'é');
+        assert_eq!(cell.bg, 0x1b1b1b);
+        assert_eq!(reply, b"\x1b[1;2R");
+    }
+
+    #[test]
+    fn scrollback_and_control_sequence_lengths_are_bounded() {
+        let mut terminal = Terminal::new(8, 2);
+        for _ in 0..HISTORY + 1024 {
+            terminal.feed(b"line\r\n", |_| {});
+        }
+        assert_eq!(terminal.history.len(), HISTORY);
+        terminal.scroll_view(isize::MAX);
+        assert_eq!(terminal.offset, HISTORY);
+        terminal.feed(b"\x1b[3J", |_| {});
+        assert!(terminal.history.is_empty());
+        terminal.feed(b"\x1b[", |_| {});
+        for _ in 0..500 {
+            terminal.feed(b"9", |_| {});
+        }
+        terminal.feed(b"\r\x1b[HOK", |_| {});
+        assert_eq!(terminal.viewport_row(0)[0].ch, 'O');
+        assert_eq!(terminal.viewport_row(0)[1].ch, 'K');
+    }
+
+    #[test]
+    fn arbitrary_stream_chunks_keep_screen_coordinates_in_bounds() {
+        let mut terminal = Terminal::new(17, 5);
+        let mut state = 0x8ef7_3315u32;
+        let mut bytes = [0; 64];
+        for iteration in 0..2048 {
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *byte = state as u8;
+            }
+            terminal.feed(&bytes, |_| {});
+            terminal.scroll_view((iteration % 7) - 3);
+            assert!(terminal.screen.x < terminal.cols && terminal.screen.y < terminal.rows);
+            assert!(terminal.history.len() <= HISTORY);
+            for y in 0..terminal.rows {
+                assert_eq!(terminal.viewport_row(y).len(), terminal.cols);
+            }
+        }
+    }
+
+    #[test]
+    fn dec_graphics_and_colon_rgb() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed(
+            b"\x1b(0lqk\x1b(Ba\x1b)0\x0ex\x0f\x1b[1;38:2::27:27:27;48:5:123mZ",
+            |_| {},
+        );
+        let row = terminal.viewport_row(0);
+        assert_eq!(
+            row[..6]
+                .iter()
+                .map(|cell| cell.ch)
+                .collect::<alloc::string::String>(),
+            "┌─┐a│Z"
+        );
+        assert_eq!(row[5].fg, 0x1b1b1b);
+        assert_eq!(row[5].bg, indexed_color(123));
+        assert!(row[5].bold);
+    }
+
+    #[test]
+    fn unicode_width_and_clipboard_preserve_codepoints() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed("界😀e\u{0301}Z".as_bytes(), |_| {});
+        let row = terminal.viewport_row(0);
+        assert_eq!(
+            (row[0].span, row[1].span, row[2].span, row[3].span),
+            (2, 0, 2, 0)
+        );
+        assert_eq!(row[4].marks[0], '\u{0301}');
+        assert_eq!(row[5].ch, 'Z');
+        terminal.selection = Some((0, 5));
+        let mut output = alloc::string::String::new();
+        terminal.selection_chars(|ch| output.push(ch));
+        assert_eq!(output, "界😀e\u{0301}Z");
+        terminal.feed(b"\x1b[2GX", |_| {});
+        assert_eq!(terminal.viewport_row(0)[0].ch, ' ');
+        assert_eq!(terminal.viewport_row(0)[1].ch, 'X');
     }
 }
