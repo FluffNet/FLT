@@ -1,0 +1,5 @@
+/target/
+/.flt-build.*/
+/fakeroot-*/
+/*.pkg.tar.zst
+/*.pkg.tar.zst.sig

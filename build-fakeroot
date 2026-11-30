@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+export LC_ALL=C
+
+version=2026.12-1
+builddate=$(date +%s)
+target_dir="${CARGO_TARGET_DIR:-target}"
+rust_doc=$("${RUSTC:-rustc}" --print sysroot)/share/doc/rust
+ownership=(--no-xattrs --no-fflags --no-acls --uid 0 --gid 0 --uname root --gname root)
+
+# Serialize release builds in this checkout and keep staging on the same filesystem.
+exec 9< .
+flock 9
+stage=$(mktemp -d .flt-build.XXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+
+for arch in x86_64 aarch64; do
+    cargo build --locked --offline --release --target "$arch-unknown-none"
+    pkgname=flt
+    if [[ $arch == aarch64 ]]; then
+        pkgname=flt-aarch64
+    fi
+    root="$stage/fakeroot-$arch"
+    archive="$pkgname-$version-$arch.pkg.tar.zst"
+    install -Dm755 "$target_dir/$arch-unknown-none/release/flt" "$root/usr/bin/flt"
+    install -Dm644 systemd/fltvt@.service "$root/usr/lib/systemd/system/fltvt@.service"
+    install -Dm644 systemd/fltvt@tty1.service.d/10-display-manager.conf \
+        "$root/usr/lib/systemd/system/fltvt@tty1.service.d/10-display-manager.conf"
+    install -Dm644 assets/Hack-LICENSE "$root/usr/share/licenses/flt/Hack-LICENSE"
+    install -Dm644 assets/DejaVu-LICENSE "$root/usr/share/licenses/flt/DejaVu-LICENSE"
+    install -Dm644 assets/KMSCON-LICENSE "$root/usr/share/licenses/flt/KMSCON-LICENSE"
+    install -Dm644 THIRD-PARTY.md "$root/usr/share/licenses/flt/THIRD-PARTY.md"
+    rust_licenses="$root/usr/share/licenses/flt/rust"
+    install -Dm644 "$rust_doc/COPYRIGHT-library.html" "$rust_licenses/COPYRIGHT-library.html"
+    install -d "$rust_licenses/licenses"
+    install -m644 "$rust_doc"/licenses/*.txt "$rust_licenses/licenses/"
+    install -Dm644 README.md "$root/usr/share/doc/flt/README.md"
+    install -Dm644 docs/fastfetch.png "$root/usr/share/doc/flt/docs/fastfetch.png"
+    install -Dm644 docs/btop.png "$root/usr/share/doc/flt/docs/btop.png"
+
+    size=$(find "$root/usr" -type f -printf '%s\n' | awk '{total += $1} END {print total}')
+    {
+        printf 'pkgname = %s\npkgbase = flt\npkgver = %s\n' "$pkgname" "$version"
+        printf 'pkgdesc = FluffLinuxTerminal local virtual console\n'
+        printf 'url = https://github.com/FluffNet/FLT\n'
+        printf 'builddate = %s\npackager = FluffNet LLC\n' "$builddate"
+        printf 'size = %s\narch = %s\n' "$size" "$arch"
+        printf 'depend = systemd\ndepend = util-linux\ndepend = ncurses\n'
+        if [[ $arch == aarch64 ]]; then
+            printf 'provides = flt=%s\n' "$version"
+        fi
+        printf 'xdata = pkgtype=pkg\n'
+    } > "$root/.PKGINFO"
+    bsdtar -cf - --format=mtree --options='mtree:use-set,type,uid,gid,mode,time,size,sha256,md5,link' \
+        "${ownership[@]}" -C "$root" .PKGINFO usr | gzip -n > "$root/.MTREE"
+    bsdtar -cf - "${ownership[@]}" -C "$root" .PKGINFO .MTREE usr |
+        zstd -q -T0 --ultra -20 -o "$stage/$archive"
+    zstd -tq "$stage/$archive"
+done
+
+for arch in x86_64 aarch64; do
+    root="fakeroot-$arch"
+    previous="$stage/previous-$arch"
+    if [[ -e $root || -L $root ]]; then
+        if [[ ! -d $root || -L $root || ! -f $root/.PKGINFO ]] ||
+            ! grep -Fxq 'pkgbase = flt' "$root/.PKGINFO"; then
+            printf 'Move %s aside before building. It is not an FLT fakeroot.\n' "$root" >&2
+            exit 1
+        fi
+        mv -T -- "$root" "$previous"
+    fi
+    if ! mv -T -- "$stage/$root" "$root"; then
+        if [[ -d $previous ]]; then
+            mv -T -- "$previous" "$root"
+        fi
+        exit 1
+    fi
+    printf 'Built %s\n' "$root"
+done
+
+for archive in "$stage"/*.pkg.tar.zst; do
+    mv -fT -- "$archive" "${archive##*/}"
+    printf 'Built %s\n' "${archive##*/}"
+done

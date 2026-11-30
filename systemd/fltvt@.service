@@ -1,0 +1,16 @@
+[Unit]
+Description=Fluff Linux Terminal on %I
+After=systemd-user-sessions.service systemd-vconsole-setup.service
+Conflicts=getty@%i.service kmsconvt@%i.service
+OnFailure=getty@%i.service
+ConditionPathExists=/dev/tty0
+
+[Service]
+ExecStart=/usr/bin/flt --vt %I
+Restart=on-success
+RestartSec=250ms
+SuccessExitStatus=77
+RestartPreventExitStatus=77
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
