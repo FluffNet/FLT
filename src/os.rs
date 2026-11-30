@@ -14,6 +14,9 @@ mod nr {
     pub const IOCTL: usize = 16;
     pub const MADVISE: usize = 28;
     pub const NANOSLEEP: usize = 35;
+    pub const SOCKET: usize = 41;
+    pub const RECVFROM: usize = 45;
+    pub const BIND: usize = 49;
     pub const CLONE: usize = 56;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
@@ -46,6 +49,9 @@ mod nr {
     pub const PRCTL: usize = 167;
     pub const GETEUID: usize = 175;
     pub const MUNMAP: usize = 215;
+    pub const SOCKET: usize = 198;
+    pub const BIND: usize = 200;
+    pub const RECVFROM: usize = 207;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const MMAP: usize = 222;
@@ -153,6 +159,76 @@ pub const NONBLOCK: usize = 0o4000;
 pub const DIRECTORY: usize = 0o200000;
 #[cfg(target_arch = "aarch64")]
 pub const DIRECTORY: usize = 0o40000;
+
+#[repr(C)]
+struct NetlinkAddress {
+    family: u16,
+    padding: u16,
+    pid: u32,
+    groups: u32,
+}
+
+pub struct Uevents(File);
+
+impl Uevents {
+    pub fn open() -> Result<Self> {
+        const NETLINK: usize = 16;
+        const UEVENT: usize = 15;
+        let socket = File(call(
+            nr::SOCKET,
+            [NETLINK, 2 | NONBLOCK | 0o2000000, UEVENT, 0, 0, 0],
+            "open kernel uevent socket",
+        )?);
+        let address = NetlinkAddress {
+            family: NETLINK as u16,
+            padding: 0,
+            pid: 0,
+            groups: 1,
+        };
+        call(
+            nr::BIND,
+            [
+                socket.0,
+                &address as *const _ as usize,
+                core::mem::size_of_val(&address),
+                0,
+                0,
+                0,
+            ],
+            "subscribe to kernel uevents",
+        )?;
+        Ok(Self(socket))
+    }
+
+    pub fn read_kernel(&self, bytes: &mut [u8]) -> Result<usize> {
+        let mut address = NetlinkAddress {
+            family: 0,
+            padding: 0,
+            pid: 0,
+            groups: 0,
+        };
+        let mut len = core::mem::size_of_val(&address) as u32;
+        let size = call(
+            nr::RECVFROM,
+            [
+                self.0.0,
+                bytes.as_mut_ptr() as usize,
+                bytes.len(),
+                0,
+                &mut address as *mut _ as usize,
+                &mut len as *mut _ as usize,
+            ],
+            "receive kernel uevent",
+        )?;
+        if len as usize != core::mem::size_of_val(&address)
+            || address.family != 16
+            || address.pid != 0
+        {
+            return Ok(0);
+        }
+        Ok(size)
+    }
+}
 
 pub struct File(usize);
 impl File {

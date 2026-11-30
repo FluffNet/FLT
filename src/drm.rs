@@ -1,10 +1,10 @@
 // DRM/KMS console mirroring on one graphics card. Layouts match the Linux drm_mode.h UAPI.
-use crate::os::{self as io, File, RDWR};
+use crate::os::{self as io, File, RDWR, Uevents};
 use alloc::{format, vec, vec::Vec};
 use core::ptr::NonNull;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Mode {
     clock: u32,
     width: u16,
@@ -165,6 +165,45 @@ fn connector(fd: &File, id: u32) -> io::Result<Connector> {
     Ok(connector)
 }
 
+fn cached_connector(fd: &File, id: u32) -> io::Result<Connector> {
+    // A capacity of one queries cached status without forcing an EDID probe.
+    let mut placeholder = Mode::default();
+    let mut connector = Connector {
+        id,
+        mode_count: 1,
+        modes: &mut placeholder as *mut Mode as u64,
+        ..Connector::default()
+    };
+    request(fd, 0xa7, &mut connector)?;
+    Ok(connector)
+}
+
+fn connected(fd: &File) -> io::Result<Vec<u32>> {
+    let (_, ids) = resources(fd)?;
+    let mut result = Vec::new();
+    for id in ids {
+        if cached_connector(fd, id)?.connected == 1 {
+            result.push(id);
+        }
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+fn hotplug_event(bytes: &[u8], device: &[u8]) -> bool {
+    let mut drm = false;
+    let mut hotplug = false;
+    let mut card = false;
+    for field in bytes.split(|&b| b == 0) {
+        drm |= field == b"SUBSYSTEM=drm";
+        hotplug |= field == b"HOTPLUG=1";
+        card |= field
+            .strip_prefix(b"DEVNAME=")
+            .is_some_and(|name| name == device);
+    }
+    drm && hotplug && card
+}
+
 fn current_crtc(fd: &File, id: u32) -> io::Result<Crtc> {
     let mut crtc = Crtc {
         id,
@@ -267,14 +306,7 @@ fn probe(fd: &File) -> io::Result<Vec<(u32, u32, Mode)>> {
         };
         outputs.push((plan.connector, crtc, mode));
     }
-    if outputs.is_empty() {
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no supported connected DRM output",
-        ))
-    } else {
-        Ok(outputs)
-    }
+    Ok(outputs)
 }
 
 fn bounded(count: u32) -> io::Result<usize> {
@@ -300,7 +332,6 @@ struct Output {
     buffer: DumbBuffer,
     fb: u32,
     mapping: Option<NonNull<u8>>,
-    previous: Option<SavedOutput>,
 }
 
 impl Output {
@@ -311,7 +342,6 @@ impl Output {
             mode,
             fb: 0,
             mapping: None,
-            previous: None,
             buffer: DumbBuffer {
                 width: mode.width.into(),
                 height: mode.height.into(),
@@ -360,7 +390,7 @@ impl Output {
         Ok(())
     }
 
-    fn activate(&mut self, fd: &File) -> io::Result<()> {
+    fn activate(&self, fd: &File) -> io::Result<()> {
         let mut current = Crtc {
             connectors: &self.connector as *const u32 as u64,
             count: 1,
@@ -371,18 +401,6 @@ impl Output {
             ..Crtc::default()
         };
         request(fd, 0xa2, &mut current)
-    }
-
-    fn restore(&mut self, fd: &File) {
-        if let Some(mut saved) = self.previous.take() {
-            if saved.crtc.mode_valid != 0 {
-                saved.crtc.connectors = saved.connectors.as_ptr() as u64;
-                saved.crtc.count = saved.connectors.len() as u32;
-            }
-            if let Err(error) = request(fd, 0xa2, &mut saved.crtc) {
-                io::log(format_args!("flt: could not restore DRM output: {error}"));
-            }
-        }
     }
 
     fn free(&mut self, fd: &File) {
@@ -404,6 +422,13 @@ pub struct Drm {
     width: usize,
     height: usize,
     active: bool,
+    saved: Vec<SavedOutput>,
+    touched: Vec<u32>,
+    events: Option<Uevents>,
+    device: alloc::string::String,
+    connected: Vec<u32>,
+    refresh_pending: bool,
+    poll_ticks: u8,
 }
 
 impl Drm {
@@ -418,7 +443,7 @@ impl Drm {
                     continue;
                 }
             };
-            match Self::open_card(fd) {
+            match Self::open_card(fd, index) {
                 Ok(card) => return Ok(card),
                 Err(error) => last = error,
             }
@@ -426,39 +451,38 @@ impl Drm {
         Err(last)
     }
 
-    fn open_card(fd: File) -> io::Result<Self> {
+    fn open_card(fd: File, index: u8) -> io::Result<Self> {
         master(&fd, true)?;
-        let outputs: Vec<_> = probe(&fd)?
-            .into_iter()
-            .map(|(connector, crtc, mode)| Output::new(connector, crtc, mode))
-            .collect();
-        let width = outputs
+        let plans = probe(&fd)?;
+        let width = plans
             .iter()
-            .map(|output| usize::from(output.mode.width))
+            .map(|plan| usize::from(plan.2.width))
             .min()
-            .unwrap();
-        let height = outputs
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no supported connected DRM output")
+            })?;
+        let height = plans
             .iter()
-            .map(|output| usize::from(output.mode.height))
+            .map(|plan| usize::from(plan.2.height))
             .min()
             .unwrap();
         let mut display = Self {
             fd,
-            outputs,
+            outputs: Vec::new(),
             width,
             height,
-            active: false,
+            active: true,
+            saved: Vec::new(),
+            touched: Vec::new(),
+            events: Uevents::open().ok(),
+            device: format!("dri/card{index}"),
+            connected: Vec::new(),
+            refresh_pending: false,
+            poll_ticks: 0,
         };
-        for output in &mut display.outputs {
-            output.allocate(&display.fd)?;
-        }
-        display.resume()?;
-        for output in &display.outputs {
-            io::log(format_args!(
-                "flt: DRM connector {} at {}x{} (framebuffer {})",
-                output.connector, output.mode.width, output.mode.height, output.fb
-            ));
-        }
+        display.saved = snapshot(&display.fd)?;
+        display.reconcile(&plans, false)?;
+        display.connected = connected(&display.fd)?;
         Ok(display)
     }
 
@@ -475,49 +499,146 @@ impl Drm {
         }
         master(&self.fd, true)?;
         self.active = true;
-        let result = self.activate_outputs();
+        let result = (|| {
+            self.saved = snapshot(&self.fd)?;
+            self.refresh(true)
+        })();
         if result.is_err() {
             self.pause();
         }
         result
     }
 
-    fn activate_outputs(&mut self) -> io::Result<()> {
-        let (_, connectors) = resources(&self.fd)?;
-        let mut routes = Vec::new();
-        for id in connectors {
-            let current = connector(&self.fd, id)?;
-            if current.encoder != 0 {
-                routes.push((id, encoder(&self.fd, current.encoder)?.crtc));
+    pub fn check_hotplug(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.poll_ticks != 0 {
+            self.poll_ticks -= 1;
+            return false;
+        }
+        self.poll_ticks = 24;
+        let mut changed = self.refresh_pending;
+        if let Some(events) = &self.events {
+            let mut packet = [0u8; 4096];
+            for _ in 0..32 {
+                match events.read_kernel(&mut packet) {
+                    Ok(size) => changed |= hotplug_event(&packet[..size], self.device.as_bytes()),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        changed = true;
+                        break;
+                    }
+                }
             }
         }
-        // Snapshot all routes before touching any output, including cloned routes.
-        let previous = self
-            .outputs
-            .iter()
-            .map(|output| {
-                let crtc = current_crtc(&self.fd, output.crtc)?;
-                let connectors = routes
-                    .iter()
-                    .filter_map(|&(id, crtc)| (crtc == output.crtc).then_some(id))
-                    .collect();
-                Ok(SavedOutput { crtc, connectors })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        for (output, previous) in self.outputs.iter_mut().zip(previous) {
-            output.previous = Some(previous);
+        // Catch a missed notification, and tolerate kernels without the uevent socket.
+        if !changed && let Ok(current) = connected(&self.fd) {
+            changed = current != self.connected;
         }
-        for output in &mut self.outputs {
-            output.activate(&self.fd)?;
+        if !changed {
+            return false;
+        }
+        match self.refresh(false) {
+            Ok(()) => {
+                self.refresh_pending = false;
+                true
+            }
+            Err(error) => {
+                if !self.refresh_pending {
+                    io::log(format_args!("flt: retrying DRM hotplug after {error}"));
+                }
+                self.refresh_pending = true;
+                false
+            }
+        }
+    }
+
+    fn refresh(&mut self, resume: bool) -> io::Result<()> {
+        let plans = probe(&self.fd)?;
+        let observed = connected(&self.fd)?;
+        // An event may arrive after an unplug and reconnect on the same port.
+        self.reconcile(&plans, resume || observed == self.connected)?;
+        self.connected = observed;
+        Ok(())
+    }
+
+    fn reconcile(&mut self, plans: &[(u32, u32, Mode)], reapply: bool) -> io::Result<()> {
+        let key = |output: &Output| (output.connector, output.crtc, output.mode);
+        let mut added: Vec<_> = plans
+            .iter()
+            .filter(|&&plan| !self.outputs.iter().any(|output| key(output) == plan))
+            .map(|&(connector, crtc, mode)| Output::new(connector, crtc, mode))
+            .collect();
+        // Capture rollback state independently of the desktop snapshot.
+        let current = snapshot(&self.fd)?;
+        let mut changed = Vec::new();
+        let result = (|| {
+            for output in &mut added {
+                output.allocate(&self.fd)?;
+            }
+            for output in self
+                .outputs
+                .iter()
+                .filter(|output| reapply && plans.contains(&key(output)))
+                .chain(&added)
+            {
+                if let Some(previous) = current
+                    .iter()
+                    .find(|saved| saved.connectors.contains(&output.connector))
+                {
+                    if !changed.contains(&previous.crtc.id) {
+                        changed.push(previous.crtc.id);
+                    }
+                }
+                if !changed.contains(&output.crtc) {
+                    changed.push(output.crtc);
+                }
+                output.activate(&self.fd)?;
+            }
+            Ok(())
+        })();
+        for &crtc in &changed {
+            if !self.touched.contains(&crtc) {
+                self.touched.push(crtc);
+            }
+        }
+        if let Err(error) = result {
+            restore(&self.fd, &current, &changed);
+            for output in &mut added {
+                output.free(&self.fd);
+            }
+            return Err(error);
+        }
+        self.outputs.retain_mut(|output| {
+            if plans.contains(&key(output)) {
+                return true;
+            }
+            output.free(&self.fd);
+            io::log(format_args!(
+                "flt: DRM connector {} removed",
+                output.connector
+            ));
+            false
+        });
+        for output in &added {
+            io::log(format_args!(
+                "flt: DRM connector {} at {}x{} (framebuffer {})",
+                output.connector, output.mode.width, output.mode.height, output.fb
+            ));
+        }
+        self.outputs.append(&mut added);
+        if self.outputs.is_empty() {
+            io::log(format_args!("flt: waiting for a DRM display to reconnect"));
         }
         Ok(())
     }
 
     pub fn pause(&mut self) {
         if self.active {
-            for output in self.outputs.iter_mut().rev() {
-                output.restore(&self.fd);
-            }
+            restore(&self.fd, &self.saved, &self.touched);
+            self.saved.clear();
+            self.touched.clear();
             let _ = master(&self.fd, false);
             self.active = false;
         }
@@ -527,24 +648,38 @@ impl Drm {
         let line = self.width * 4;
         for output in &self.outputs {
             let map = output.mapping.expect("live DRM mapping");
-            let x = (usize::from(output.mode.width) - self.width) / 2;
-            let y = (usize::from(output.mode.height) - self.height) / 2;
+            let width = usize::from(output.mode.width);
+            let height = usize::from(output.mode.height);
+            let (w, h) = fit_canvas(self.width, self.height, width, height);
+            let x = (width - w) / 2;
+            let y = (height - h) / 2;
             let pitch = output.buffer.pitch as usize;
-            for row in start..end {
-                let src = &pixels[row * line..(row + 1) * line];
-                // The console fits inside the validated scanout dimensions.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        map.as_ptr().add((y + row) * pitch + x * 4),
-                        line,
-                    )
-                };
+            let from = (start * h).div_ceil(self.height);
+            let to = (end * h).div_ceil(self.height);
+            for row in from..to {
+                let source = row * self.height / h;
+                let src = &pixels[source * line..(source + 1) * line];
+                // These coordinates fit inside the validated scanout dimensions.
+                let dest = unsafe { map.as_ptr().add((y + row) * pitch + x * 4) };
+                if w == self.width {
+                    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dest, line) };
+                } else {
+                    for column in 0..w {
+                        let source = column * self.width / w;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                src.as_ptr().add(source * 4),
+                                dest.add(column * 4),
+                                4,
+                            )
+                        };
+                    }
+                }
             }
         }
     }
 
-    pub fn present(&self) -> io::Result<()> {
+    pub fn present(&mut self) -> io::Result<()> {
         for output in &self.outputs {
             let mut dirty = Dirty {
                 fb: output.fb,
@@ -555,10 +690,79 @@ impl Drm {
             };
             match request(&self.fd, 0xb1, &mut dirty) {
                 Err(error) if matches!(error.raw_os_error(), Some(22 | 38 | 95)) => (),
+                Err(error) if matches!(error.raw_os_error(), Some(2 | 19 | 67)) => {
+                    self.refresh_pending = true;
+                }
                 result => result?,
             }
         }
         Ok(())
+    }
+}
+
+fn snapshot(fd: &File) -> io::Result<Vec<SavedOutput>> {
+    let (crtcs, connectors) = resources(fd)?;
+    let mut routes = Vec::new();
+    for id in connectors {
+        let current = cached_connector(fd, id)?;
+        if current.encoder != 0 {
+            routes.push((id, encoder(fd, current.encoder)?.crtc));
+        }
+    }
+    crtcs
+        .into_iter()
+        .map(|id| {
+            let crtc = current_crtc(fd, id)?;
+            let connectors = routes
+                .iter()
+                .filter_map(|&(connector, crtc)| (id == crtc).then_some(connector))
+                .collect();
+            Ok(SavedOutput { crtc, connectors })
+        })
+        .collect()
+}
+
+fn restore(fd: &File, saved: &[SavedOutput], touched: &[u32]) {
+    for output in saved
+        .iter()
+        .rev()
+        .filter(|output| touched.contains(&output.crtc.id))
+    {
+        let mut crtc = output.crtc;
+        if crtc.mode_valid != 0 {
+            let usable: Vec<_> = output
+                .connectors
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    cached_connector(fd, id).is_ok_and(|connector| connector.connected == 1)
+                })
+                .collect();
+            if usable.is_empty() {
+                crtc = Crtc {
+                    id: crtc.id,
+                    ..Crtc::default()
+                };
+            } else {
+                crtc.connectors = usable.as_ptr() as u64;
+                crtc.count = usable.len() as u32;
+            }
+            if let Err(error) = request(fd, 0xa2, &mut crtc) {
+                io::log(format_args!("flt: could not restore DRM output: {error}"));
+            }
+        } else if let Err(error) = request(fd, 0xa2, &mut crtc) {
+            io::log(format_args!("flt: could not disable DRM output: {error}"));
+        }
+    }
+}
+
+fn fit_canvas(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize) {
+    if sw <= dw && sh <= dh {
+        (sw, sh)
+    } else if dw * sh <= dh * sw {
+        (dw, (sh * dw / sw).max(1))
+    } else {
+        ((sw * dh / sh).max(1), dh)
     }
 }
 
@@ -583,5 +787,23 @@ mod tests {
         assert_eq!(size_of::<Crtc>(), 104);
         assert_eq!(size_of::<Encoder>(), 20);
         assert_eq!(size_of::<DumbBuffer>(), 32);
+    }
+
+    #[test]
+    fn hotplug_events_match_only_the_selected_card() {
+        let fields = b"change@/devices/drm/card1\0SUBSYSTEM=drm\0HOTPLUG=1\0DEVNAME=dri/card1\0";
+        assert!(hotplug_event(fields, b"dri/card1"));
+        assert!(!hotplug_event(fields, b"dri/card10"));
+        assert!(!hotplug_event(
+            b"SUBSYSTEM=drm\0HOTPLUG=0\0DEVNAME=dri/card1\0",
+            b"dri/card1"
+        ));
+    }
+
+    #[test]
+    fn preserves_terminal_grid_when_a_smaller_screen_joins() {
+        assert_eq!(fit_canvas(1920, 1080, 2560, 1440), (1920, 1080));
+        assert_eq!(fit_canvas(1920, 1080, 1024, 768), (1024, 576));
+        assert_eq!(fit_canvas(1920, 1080, 1024, 450), (800, 450));
     }
 }

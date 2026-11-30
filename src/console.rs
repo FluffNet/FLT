@@ -102,7 +102,8 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             display.resume()?;
         }
         let active = vt.is_active()?;
-        let mut dirty = active && (!was_active || acquire);
+        let redraw = active && (display.check_hotplug() || !was_active || acquire);
+        let mut dirty = redraw;
         for _ in 0..8 {
             match pty.read(&mut output) {
                 Ok(0) => break,
@@ -218,7 +219,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             let pointer = devices.pointer.map(|(x, y)| {
                 (y / font.height).min(rows - 1) * cols + (x / font.width).min(cols - 1)
             });
-            display.paint(&font, &terminal, pointer, !was_active || acquire)?;
+            display.paint(&font, &terminal, pointer, redraw)?;
         }
         was_active = active;
         io::sleep_ms(10);

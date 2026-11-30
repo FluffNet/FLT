@@ -388,6 +388,13 @@ impl Display {
         Ok(())
     }
 
+    pub fn check_hotplug(&mut self) -> bool {
+        match &mut self.target {
+            DisplayTarget::Drm(drm) => drm.check_hotplug(),
+            DisplayTarget::Framebuffer { .. } => false,
+        }
+    }
+
     fn open_framebuffer() -> io::Result<Self> {
         let file = File::open("/dev/fb0", RDWR)?;
         let mut var = VarInfo::default();
@@ -569,7 +576,7 @@ impl Display {
         if full {
             self.flush_lines(terminal.rows * font.height, self.height)?;
         }
-        if updated && let DisplayTarget::Drm(drm) = &self.target {
+        if updated && let DisplayTarget::Drm(drm) = &mut self.target {
             drm.present()?;
         }
         Ok(())
