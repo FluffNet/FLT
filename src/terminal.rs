@@ -186,13 +186,8 @@ impl Terminal {
         self.selection = None;
     }
 
-    fn selection_range(&self) -> Option<(usize, usize)> {
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
         self.selection.map(|(a, b)| (a.min(b), a.max(b)))
-    }
-
-    pub fn selected(&self, cell: usize) -> bool {
-        self.selection_range()
-            .is_some_and(|(a, b)| (a..=b).contains(&cell))
     }
 
     // Iterate twice when copying: first measure, then write directly to protected memory.

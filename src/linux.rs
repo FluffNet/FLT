@@ -418,22 +418,43 @@ impl Display {
         let full = redraw || self.painted_rows.is_empty();
         self.painted_rows.resize_with(terminal.rows, Vec::new);
         let cursor = terminal.cursor_position();
+        let selection = terminal.selection_range();
         let mut updated = false;
         for y in 0..terminal.rows {
+            let first = y * terminal.cols;
+            let last = first + terminal.cols - 1;
+            let in_row = |index: &usize| (first..=last).contains(index);
+            let cursor = cursor.filter(in_row);
+            let pointer = pointer.filter(in_row);
+            let selected = selection
+                .filter(|&(start, end)| start <= last && end >= first)
+                .map(|(start, end)| start.max(first)..=end.min(last));
+            let row = terminal.viewport_row(y);
+            if !full
+                && cursor.is_none()
+                && pointer.is_none()
+                && selected.is_none()
+                && row == self.painted_rows[y]
+            {
+                continue;
+            }
             self.paint_row.clear();
-            self.paint_row
-                .extend(terminal.viewport_row(y).iter().copied().enumerate().map(
-                    |(x, mut cell)| {
-                        let index = y * terminal.cols + x;
-                        if terminal.selected(index) || cursor == Some(index) {
-                            core::mem::swap(&mut cell.fg, &mut cell.bg);
-                        }
-                        if pointer == Some(index) {
-                            cell.bg = 0x545454;
-                        }
-                        cell
-                    },
-                ));
+            self.paint_row.extend_from_slice(row);
+            if let Some(range) = &selected {
+                for index in range.clone() {
+                    let cell = &mut self.paint_row[index - first];
+                    core::mem::swap(&mut cell.fg, &mut cell.bg);
+                }
+            }
+            if let Some(index) =
+                cursor.filter(|index| !selected.as_ref().is_some_and(|range| range.contains(index)))
+            {
+                let cell = &mut self.paint_row[index - first];
+                core::mem::swap(&mut cell.fg, &mut cell.bg);
+            }
+            if let Some(index) = pointer {
+                self.paint_row[index - first].bg = 0x545454;
+            }
             if !full && self.paint_row == self.painted_rows[y] {
                 continue;
             }
