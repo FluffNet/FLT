@@ -1,10 +1,12 @@
-use crate::linux::{Vt, axis_range};
+use crate::linux::{Vt, axis_range, is_pointer_device};
 use crate::os::{self as io, File, NONBLOCK};
 use alloc::{collections::BTreeSet, format, vec::Vec};
 
 const SCROLL_LOCK: u8 = 1;
 const NUM_LOCK: u8 = 2;
 const CAPS_LOCK: u8 = 4;
+const POINTER_IDLE_MS: u64 = 2000;
+const BTN_LEFT: u16 = 272;
 
 #[derive(Debug)]
 pub enum Event {
@@ -12,6 +14,7 @@ pub enum Event {
     Copy,
     Paste,
     Zoom(i8),
+    ResetZoom,
     Scroll(isize),
     Switch(u16),
     Move,
@@ -20,7 +23,9 @@ pub enum Event {
 
 pub struct Devices {
     devices: Vec<Device>,
-    pub pointer: Option<(usize, usize)>,
+    pointer: Option<(usize, usize)>,
+    pointer_source: Option<u16>,
+    pointer_deadline: Option<u64>,
     size: (usize, usize),
     keyboard: Keyboard,
     polls_until_scan: u8,
@@ -28,6 +33,7 @@ pub struct Devices {
 struct Device {
     index: u16,
     connected: bool,
+    is_pointer: bool,
     file: File,
     pressed: BTreeSet<u16>,
     x: Option<(i32, i32)>,
@@ -39,6 +45,8 @@ impl Devices {
         let mut devices = Self {
             devices: Vec::new(),
             pointer: None,
+            pointer_source: None,
+            pointer_deadline: None,
             size: (width, height),
             keyboard: Keyboard {
                 composition: vt.composition()?,
@@ -48,11 +56,27 @@ impl Devices {
             },
             polls_until_scan: 50,
         };
-        devices.scan();
+        devices.scan(true);
         Ok(devices)
     }
 
-    fn scan(&mut self) {
+    pub fn hide_pointer(&mut self) {
+        self.pointer_deadline = None;
+    }
+
+    pub fn visible_pointer(&mut self) -> Option<(usize, usize)> {
+        if self
+            .pointer_deadline
+            .is_some_and(|deadline| io::monotonic_ms().is_ok_and(|now| now < deadline))
+        {
+            self.pointer
+        } else {
+            self.hide_pointer();
+            None
+        }
+    }
+
+    fn scan(&mut self, active: bool) {
         let Ok(directory) = File::open("/dev/input", io::DIRECTORY) else {
             return;
         };
@@ -72,9 +96,17 @@ impl Devices {
             };
             let x = axis_range(&file, 0);
             let y = axis_range(&file, 1);
+            let is_pointer = is_pointer_device(&file, x.is_some() && y.is_some());
+            if is_pointer && active {
+                self.pointer
+                    .get_or_insert((self.size.0 / 2, self.size.1 / 2));
+                self.pointer_source = Some(index);
+                self.pointer_deadline = pointer_deadline();
+            }
             self.devices.push(Device {
                 index,
                 connected: true,
+                is_pointer,
                 file,
                 pressed: BTreeSet::new(),
                 x,
@@ -93,7 +125,7 @@ impl Devices {
         // Linux aarch64 and x86_64 use the same 24-byte input_event layout.
         let mut bytes = [0u8; 24 * 32];
         if self.polls_until_scan == 0 {
-            self.scan();
+            self.scan(active);
             self.polls_until_scan = 50;
         }
         self.polls_until_scan -= 1;
@@ -104,7 +136,11 @@ impl Devices {
                     Err(error) => {
                         if error.kind() == io::ErrorKind::NotFound {
                             device.connected = false;
-                            if active {
+                            if self.pointer_source == Some(device.index) {
+                                self.pointer_source = None;
+                                self.pointer_deadline = None;
+                            }
+                            if active && device.pressed.contains(&BTN_LEFT) {
                                 handle(Event::Select(false), self.pointer);
                             }
                         }
@@ -123,17 +159,31 @@ impl Devices {
                         continue;
                     }
                     let result = match (kind, code) {
-                        (1, 272) => Some(Event::Select(value != 0)),
+                        (1, BTN_LEFT) => {
+                            if value == 0 {
+                                device.pressed.remove(&code);
+                            } else {
+                                device.pressed.insert(code);
+                            }
+                            Some(Event::Select(value != 0))
+                        }
                         (1, 274) if value == 1 => Some(Event::Paste),
-                        (1, 0..=255) => self.keyboard.key(
-                            vt,
-                            &mut device.pressed,
-                            code,
-                            value,
-                            application_cursor,
-                        ),
+                        (1, 1..=255) => {
+                            let is_modifier =
+                                matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126);
+                            if value != 0 && !is_modifier {
+                                self.pointer_deadline = None;
+                            }
+                            self.keyboard.key(
+                                vt,
+                                &mut device.pressed,
+                                code,
+                                value,
+                                application_cursor,
+                            )
+                        }
                         (2, 8) => Some(Event::Scroll(value.clamp(-16, 16) as isize * 3)),
-                        (2 | 3, 0 | 1) => {
+                        (2 | 3, 0 | 1) if device.is_pointer => {
                             let axis = code as usize;
                             let limit = if axis == 0 { self.size.0 } else { self.size.1 };
                             let point = self
@@ -145,17 +195,30 @@ impl Devices {
                                 &mut point.1
                             };
                             if kind == 2 {
+                                if value == 0 {
+                                    continue;
+                                }
                                 *coordinate = coordinate
                                     .saturating_add_signed(value as isize)
                                     .min(limit - 1);
                             } else if let Some((min, max)) =
                                 if axis == 0 { device.x } else { device.y }
                             {
-                                *coordinate = ((i64::from(value.clamp(min, max)) - i64::from(min))
+                                let position = ((i64::from(value.clamp(min, max)) - i64::from(min))
                                     * (limit - 1) as i64
                                     / (i64::from(max) - i64::from(min)))
                                     as usize;
+                                if position == *coordinate
+                                    && self.pointer_source == Some(device.index)
+                                {
+                                    continue;
+                                }
+                                *coordinate = position;
+                            } else {
+                                continue;
                             }
+                            self.pointer_source = Some(device.index);
+                            self.pointer_deadline = pointer_deadline();
                             Some(Event::Move)
                         }
                         _ => None,
@@ -169,6 +232,11 @@ impl Devices {
         self.devices.retain(|device| device.connected);
     }
 }
+
+fn pointer_deadline() -> Option<u64> {
+    Some(io::monotonic_ms().ok()? + POINTER_IDLE_MS)
+}
+
 struct Keyboard {
     composition: Vec<[u32; 3]>,
     locks: u8,
@@ -233,6 +301,8 @@ impl Keyboard {
             match (base, character) {
                 (0x030a, _) | (_, Some('+' | '=')) => return Some(Event::Zoom(1)),
                 (0x030b, _) | (_, Some('-')) => return Some(Event::Zoom(-1)),
+                (_, Some('0')) => return Some(Event::ResetZoom),
+                (0x0300, _) if self.locks & NUM_LOCK != 0 => return Some(Event::ResetZoom),
                 _ => {}
             }
         }

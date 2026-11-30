@@ -25,6 +25,7 @@ mod nr {
     pub const SETSID: usize = 112;
     pub const MLOCK: usize = 149;
     pub const PRCTL: usize = 157;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
     pub const GETDENTS64: usize = 217;
@@ -43,6 +44,7 @@ mod nr {
     pub const WRITE: usize = 64;
     pub const EXIT_GROUP: usize = 94;
     pub const NANOSLEEP: usize = 101;
+    pub const CLOCK_GETTIME: usize = 113;
     pub const KILL: usize = 129;
     pub const SIGACTION: usize = 134;
     pub const SETSID: usize = 157;
@@ -360,6 +362,17 @@ pub fn sleep_ms(ms: usize) {
         [ts.as_ptr() as usize, 0, 0, 0, 0, 0],
         "nanosleep",
     );
+}
+
+pub fn monotonic_ms() -> Result<u64> {
+    const CLOCK_MONOTONIC: usize = 1;
+    let mut time = [0u64; 2]; // Linux timespec on both supported architectures.
+    call(
+        nr::CLOCK_GETTIME,
+        [CLOCK_MONOTONIC, time.as_mut_ptr() as usize, 0, 0, 0, 0],
+        "read monotonic clock",
+    )?;
+    Ok(time[0] * 1000 + time[1] / 1_000_000)
 }
 
 pub fn uid() -> usize {

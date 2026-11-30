@@ -95,11 +95,13 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
     let mut queue = VecDeque::new();
     let mut dragging = false;
     let mut was_active = false;
+    let mut painted_pointer = None;
     let mut output = [0u8; 8192];
 
     while !STOP.load(Relaxed) && child.try_wait()?.is_none() {
         if RELEASE.swap(false, Relaxed) {
             dragging = false;
+            devices.hide_pointer();
             display.pause();
             vt.acknowledge_switch(false)?;
         }
@@ -188,6 +190,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                             .saturating_add_signed(step.into())
                             .min(ZOOM_SIZES.len() - 1);
                     }
+                    Event::ResetZoom => requested_zoom = DEFAULT_ZOOM,
                     Event::Select(true) => {
                         dragging = pointer.is_some();
                         terminal.selection = pointer.map(|cell| (cell, cell));
@@ -246,12 +249,13 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             queue.drain(..written);
         }
 
-        if active && dirty && !RELEASE.load(Relaxed) {
-            let pointer = devices.pointer.map(|(x, y)| {
-                (y / font.height).min(terminal.rows - 1) * terminal.cols
-                    + (x / font.width).min(terminal.cols - 1)
-            });
+        let pointer = devices.visible_pointer().map(|(x, y)| {
+            (y / font.height).min(terminal.rows - 1) * terminal.cols
+                + (x / font.width).min(terminal.cols - 1)
+        });
+        if active && (dirty || pointer != painted_pointer) && !RELEASE.load(Relaxed) {
             display.paint(&font, &terminal, pointer, redraw)?;
+            painted_pointer = pointer;
         }
         was_active = active;
         io::sleep_ms(10);

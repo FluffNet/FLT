@@ -782,6 +782,25 @@ pub fn axis_range(file: &File, code: u16) -> Option<(i32, i32)> {
     (info[1] < info[2]).then_some((info[1], info[2]))
 }
 
+pub fn is_pointer_device(file: &File, has_absolute_axes: bool) -> bool {
+    // EVIOCGBIT(EV_REL) reports relative axes, including X and Y in bits 0 and 1.
+    let mut relative = 0u8;
+    if read_ioctl(file, 0x80014522, &mut relative).is_ok() && relative & 3 == 3 {
+        return true;
+    }
+    if !has_absolute_axes {
+        return false;
+    }
+    // Absolute tablets and touchpads expose a pointer button or tool. Other
+    // absolute devices, such as gamepads and sensors, do not move the mouse.
+    const BUTTONS: [usize; 3] = [272, 320, 325]; // BTN_LEFT, BTN_TOOL_PEN, BTN_TOOL_FINGER
+    let mut keys = [0u8; 41];
+    read_ioctl(file, 0x80294521, &mut keys).is_ok()
+        && BUTTONS
+            .iter()
+            .any(|&key| keys[key / 8] & (1 << (key % 8)) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CLIPBOARD_LIMIT, Clipboard};
