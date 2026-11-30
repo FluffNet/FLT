@@ -1,6 +1,6 @@
 use crate::bitmap::Bitmap;
 use crate::os::{self as io, Child, File, NOCTTY, NONBLOCK, RDWR};
-use crate::terminal::Terminal;
+use crate::terminal::{Cell, Terminal};
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
 use core::ptr::NonNull;
 
@@ -238,13 +238,7 @@ pub struct Font {
 }
 
 impl Font {
-    fn bit(&self, ch: char, x: usize, y: usize) -> bool {
-        let glyph = self
-            .glyphs
-            .get(&ch)
-            .or_else(|| self.glyphs.get(&'?'))
-            .copied()
-            .unwrap_or(0);
+    fn bit(&self, glyph: usize, x: usize, y: usize) -> bool {
         let pitch = self.width.div_ceil(8);
         self.bytes[(glyph * 32 + y) * pitch + x / 8] & (0x80 >> (x % 8)) != 0
     }
@@ -309,7 +303,8 @@ enum DisplayTarget {
 pub struct Display {
     target: DisplayTarget,
     bytes: Vec<u8>,
-    painted_rows: Vec<Vec<(char, [char; 3], u32, u32, bool, u8)>>,
+    painted_rows: Vec<Vec<Cell>>,
+    paint_row: Vec<Cell>,
     pub width: usize,
     pub height: usize,
 }
@@ -336,6 +331,7 @@ impl Display {
             target,
             bytes: vec![0; width * height * 4],
             painted_rows: Vec::new(),
+            paint_row: Vec::new(),
             width,
             height,
         }
@@ -419,49 +415,68 @@ impl Display {
         pointer: Option<usize>,
         redraw: bool,
     ) -> io::Result<()> {
-        if redraw {
-            self.painted_rows.clear();
-        }
-        let full = self.painted_rows.is_empty();
+        let full = redraw || self.painted_rows.is_empty();
         self.painted_rows.resize_with(terminal.rows, Vec::new);
         let cursor = terminal.cursor_position();
         let mut updated = false;
         for y in 0..terminal.rows {
-            let cells: Vec<_> = terminal
-                .viewport_row(y)
-                .iter()
-                .enumerate()
-                .map(|(x, cell)| {
-                    let index = y * terminal.cols + x;
-                    let mut fg = cell.fg;
-                    let mut bg = cell.bg;
-                    if terminal.selected(index) || cursor == Some(index) {
-                        core::mem::swap(&mut fg, &mut bg);
-                    }
-                    if pointer == Some(index) {
-                        bg = 0x545454;
-                    }
-                    (cell.ch, cell.marks, fg, bg, cell.bold, cell.span)
-                })
-                .collect();
-            if cells == self.painted_rows[y] {
+            self.paint_row.clear();
+            self.paint_row
+                .extend(terminal.viewport_row(y).iter().copied().enumerate().map(
+                    |(x, mut cell)| {
+                        let index = y * terminal.cols + x;
+                        if terminal.selected(index) || cursor == Some(index) {
+                            core::mem::swap(&mut cell.fg, &mut cell.bg);
+                        }
+                        if pointer == Some(index) {
+                            cell.bg = 0x545454;
+                        }
+                        cell
+                    },
+                ));
+            if !full && self.paint_row == self.painted_rows[y] {
                 continue;
             }
-            for (x, &(ch, marks, fg, bg, bold, span)) in cells.iter().enumerate() {
-                let previous = x.checked_sub(1).and_then(|i| cells.get(i));
+            for (
+                x,
+                &Cell {
+                    ch,
+                    marks,
+                    fg,
+                    bg,
+                    bold,
+                    span,
+                },
+            ) in self.paint_row.iter().enumerate()
+            {
+                let previous = x.checked_sub(1).and_then(|i| self.paint_row.get(i));
                 let base = if span == 0 {
-                    previous.map_or(' ', |cell| cell.0)
+                    previous.map_or(' ', |cell| cell.ch)
                 } else {
                     ch
                 };
                 let wide = span != 1;
-                let fallback = font
-                    .fallback
-                    .as_ref()
-                    .filter(|_| !font.glyphs.contains_key(&base));
-                let glyph = fallback.and_then(|font| font.glyph(base));
-                let overlays =
-                    marks.map(|mark| font.fallback.as_ref().and_then(|font| font.glyph(mark)));
+                let primary = font.glyphs.get(&base).copied();
+                let glyph = if primary.is_none() {
+                    font.fallback.as_ref().and_then(|font| font.glyph(base))
+                } else {
+                    None
+                };
+                let primary = primary
+                    .or_else(|| font.glyphs.get(&'?').copied())
+                    .unwrap_or(0);
+                let overlays = marks.map(|mark| {
+                    if mark == '\0' {
+                        return (None, None);
+                    }
+                    match font.glyphs.get(&mark).copied() {
+                        Some(index) => (Some(index), None),
+                        None => (
+                            None,
+                            font.fallback.as_ref().and_then(|font| font.glyph(mark)),
+                        ),
+                    }
+                });
                 let fg = self.pixel(fg);
                 let bg = self.pixel(bg);
                 for dy in 0..font.height {
@@ -473,26 +488,22 @@ impl Display {
                             if let Some(glyph) = glyph {
                                 glyph.bit(column, dy, font.width, font.height, wide)
                             } else {
-                                span != 0 && font.bit(ch, column, dy)
+                                span != 0 && font.bit(primary, column, dy)
                             }
                         };
                         let set = bit(offset_x)
                             || bold && offset_x > 0 && bit(offset_x - 1)
-                            || marks.iter().zip(overlays).any(|(mark, glyph)| {
-                                *mark != '\0'
-                                    && if font.glyphs.contains_key(mark) {
-                                        font.bit(*mark, dx, dy)
-                                    } else {
-                                        glyph.is_some_and(|glyph| {
-                                            glyph.bit(dx, dy, font.width, font.height, false)
-                                        })
-                                    }
+                            || overlays.iter().any(|&(index, glyph)| {
+                                index.is_some_and(|index| font.bit(index, dx, dy))
+                                    || glyph.is_some_and(|glyph| {
+                                        glyph.bit(dx, dy, font.width, font.height, false)
+                                    })
                             });
                         self.bytes[offset..offset + 4].copy_from_slice(if set { &fg } else { &bg });
                     }
                 }
             }
-            self.painted_rows[y] = cells;
+            core::mem::swap(&mut self.painted_rows[y], &mut self.paint_row);
             updated = true;
             self.flush_lines(y * font.height, (y + 1) * font.height)?;
         }

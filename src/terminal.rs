@@ -1,6 +1,7 @@
-use alloc::{collections::VecDeque, format, vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 
 const HISTORY: usize = 4096;
+const CSI_MAX: usize = 128;
 pub const PALETTE: [u32; 16] = [
     0x000000, 0xb40000, 0x00a000, 0xb57800, 0x3b69c6, 0xb000b0, 0x00a0a0, 0xdadada, 0x606060,
     0xff3b30, 0x55d82c, 0xeac34b, 0x83aaff, 0xf06df0, 0x3cdddd, 0xffffff,
@@ -53,11 +54,55 @@ impl Screen {
     }
 }
 
+struct History {
+    cells: Vec<Cell>,
+    columns: usize,
+    oldest: usize,
+}
+
+impl History {
+    fn new(columns: usize) -> Self {
+        Self {
+            cells: Vec::new(),
+            columns,
+            oldest: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.cells.len() / self.columns
+    }
+
+    fn row(&self, index: usize) -> &[Cell] {
+        let slot = (self.oldest + index) % HISTORY;
+        &self.cells[slot * self.columns..(slot + 1) * self.columns]
+    }
+
+    fn push(&mut self, row: &[Cell]) {
+        if self.len() == HISTORY {
+            let start = self.oldest * self.columns;
+            self.cells[start..start + self.columns].copy_from_slice(row);
+            self.oldest = (self.oldest + 1) % HISTORY;
+        } else {
+            if self.cells.capacity() == 0 {
+                // Reserve one mapping; Linux commits its pages as rows arrive.
+                self.cells.reserve_exact(self.columns * HISTORY);
+            }
+            self.cells.extend_from_slice(row);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cells = Vec::new();
+        self.oldest = 0;
+    }
+}
+
 enum Parser {
     Text,
     Escape,
     Charset(u8),
-    Csi(Vec<u8>),
+    Csi(usize),
     String { escape: bool },
 }
 
@@ -66,9 +111,10 @@ pub struct Terminal {
     pub rows: usize,
     screen: Screen,
     primary: Option<Screen>,
-    history: VecDeque<Vec<Cell>>,
+    history: History,
     offset: usize,
     parser: Parser,
+    csi_bytes: [u8; CSI_MAX],
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_expected: usize,
@@ -91,9 +137,10 @@ impl Terminal {
             rows,
             screen: Screen::new(cols, rows),
             primary: None,
-            history: VecDeque::new(),
+            history: History::new(cols),
             offset: 0,
             parser: Parser::Text,
+            csi_bytes: [0; CSI_MAX],
             utf8: [0; 4],
             utf8_len: 0,
             utf8_expected: 0,
@@ -112,7 +159,7 @@ impl Terminal {
     pub fn viewport_row(&self, y: usize) -> &[Cell] {
         let row = self.history.len() - self.offset + y;
         if self.offset > 0 && row < self.history.len() {
-            &self.history[row]
+            self.history.row(row)
         } else if self.offset > 0 {
             &self.screen.rows[row - self.history.len()]
         } else {
@@ -203,17 +250,12 @@ impl Terminal {
         for _ in 0..count {
             let mut row = self.screen.rows.remove(start);
             if keep && self.primary.is_none() && start == 0 && end == self.rows - 1 {
-                if self.history.len() >= HISTORY {
-                    self.history.pop_front();
-                }
-                self.history.push_back(row);
+                self.history.push(&row);
                 if self.offset > 0 {
                     self.offset = (self.offset + 1).min(self.history.len());
                 }
-                row = vec![blank; self.cols];
-            } else {
-                row.fill(blank);
             }
+            row.fill(blank);
             self.screen.rows.insert(end, row);
         }
     }
@@ -237,7 +279,11 @@ impl Terminal {
     }
 
     fn print(&mut self, ch: char) {
-        let width = crate::unicode::width(ch);
+        let width = if ch.is_ascii() {
+            1
+        } else {
+            crate::unicode::width(ch)
+        };
         if width == 0 {
             let row = &mut self.screen.rows[self.screen.y];
             let x = self.screen.x;
@@ -320,7 +366,7 @@ impl Terminal {
             self.parser = match mode {
                 Parser::Text => self.text(byte),
                 Parser::Escape => match byte {
-                    b'[' => Parser::Csi(Vec::new()),
+                    b'[' => Parser::Csi(0),
                     b']' | b'P' | b'^' | b'_' | b'X' => Parser::String { escape: false },
                     b'(' | b')' | b'*' | b'+' | b'#' | b'%' => Parser::Charset(byte),
                     _ => {
@@ -343,15 +389,16 @@ impl Terminal {
                         }
                     }
                 }
-                Parser::Csi(mut params) => {
+                Parser::Csi(len) => {
                     if (0x40..=0x7e).contains(&byte) {
-                        self.csi(byte, &params, &mut reply);
+                        let params = self.csi_bytes;
+                        self.csi(byte, &params[..len], &mut reply);
                         Parser::Text
                     } else if byte == 0x1b {
                         Parser::Escape
-                    } else if params.len() < 128 && (0x20..=0x3f).contains(&byte) {
-                        params.push(byte);
-                        Parser::Csi(params)
+                    } else if len < CSI_MAX && (0x20..=0x3f).contains(&byte) {
+                        self.csi_bytes[len] = byte;
+                        Parser::Csi(len + 1)
                     } else {
                         Parser::Text
                     }
@@ -435,21 +482,38 @@ impl Terminal {
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0) as usize
         };
-        let mut args = Vec::new();
+        let mut storage = [0; CSI_MAX + 1];
+        let mut len = 0;
         for group in params.split(|&byte| byte == b';') {
             if command == b'm' && group.contains(&b':') {
-                let parts: Vec<_> = group.split(|&byte| byte == b':').map(number).collect();
-                match parts.as_slice() {
-                    [kind @ (38 | 48), 2, r, g, b] | [kind @ (38 | 48), 2, 0, r, g, b] => {
-                        args.extend([*kind, 2, *r, *g, *b]);
+                let mut parts = [0; 6];
+                let mut count = 0;
+                for field in group.split(|&byte| byte == b':') {
+                    if count == parts.len() {
+                        count += 1;
+                        break;
                     }
-                    [kind @ (38 | 48), 5, value] => args.extend([*kind, 5, *value]),
-                    _ => {}
+                    parts[count] = number(field);
+                    count += 1;
+                }
+                let rgb = match (count, parts) {
+                    (5, [kind @ (38 | 48), 2, r, g, b, _])
+                    | (6, [kind @ (38 | 48), 2, 0, r, g, b]) => Some([kind, 2, r, g, b]),
+                    _ => None,
+                };
+                if let Some(rgb) = rgb {
+                    storage[len..len + rgb.len()].copy_from_slice(&rgb);
+                    len += rgb.len();
+                } else if let (3, [kind @ (38 | 48), 5, value, ..]) = (count, parts) {
+                    storage[len..len + 3].copy_from_slice(&[kind, 5, value]);
+                    len += 3;
                 }
             } else {
-                args.push(number(group));
+                storage[len] = number(group);
+                len += 1;
             }
         }
+        let args = &storage[..len];
         if args.is_empty() {
             return;
         }
@@ -458,7 +522,7 @@ impl Terminal {
         if private {
             if matches!(command, b'h' | b'l') {
                 let enable = command == b'h';
-                for mode in args {
+                for &mode in args {
                     match mode {
                         1 => self.application_cursor = enable,
                         7 => self.autowrap = enable,
@@ -560,7 +624,7 @@ impl Terminal {
             }
             b'S' => self.shift_up(self.screen.top, self.screen.bottom, n, true),
             b'T' => self.shift_down(self.screen.top, self.screen.bottom, n),
-            b'm' => self.sgr(&args),
+            b'm' => self.sgr(args),
             b'r' => {
                 let bottom = args
                     .get(1)
@@ -718,7 +782,7 @@ mod tests {
         terminal.scroll_view(isize::MAX);
         assert_eq!(terminal.offset, HISTORY);
         terminal.feed(b"\x1b[3J", |_| {});
-        assert!(terminal.history.is_empty());
+        assert!(terminal.history.len() == 0);
         terminal.feed(b"\x1b[", |_| {});
         for _ in 0..500 {
             terminal.feed(b"9", |_| {});
@@ -788,5 +852,25 @@ mod tests {
         terminal.feed(b"\x1b[2GX", |_| {});
         assert_eq!(terminal.viewport_row(0)[0].ch, ' ');
         assert_eq!(terminal.viewport_row(0)[1].ch, 'X');
+    }
+
+    #[test]
+    fn history_reuses_storage_and_keeps_rows_in_order_after_wrap() {
+        let mut history = History::new(2);
+        for n in 0..HISTORY + 3 {
+            let cell = Cell {
+                fg: n as u32,
+                ..Cell::default()
+            };
+            history.push(&[cell; 2]);
+        }
+        assert_eq!(history.len(), HISTORY);
+        assert_eq!(history.row(0)[0].fg, 3);
+        assert_eq!(history.row(HISTORY - 1)[1].fg, (HISTORY + 2) as u32);
+        assert_eq!(history.cells.capacity(), HISTORY * 2);
+        history.clear();
+        assert_eq!(history.cells.capacity(), 0);
+        history.push(&[Cell::default(); 2]);
+        assert_eq!(history.row(0)[0].fg, DEFAULT_FG);
     }
 }
