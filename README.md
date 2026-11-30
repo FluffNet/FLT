@@ -44,4 +44,4 @@ The distribution template `fltvt@.service` accepts `ttyN` instances and leaves o
 
 ## Current limits
 
-The DRM backend shares one console across displays on the selected graphics card. The largest output sets the terminal grid. Each monitor shows as many cells as fit at the current font size, and smaller views follow the text cursor when it is visible. FLT detects added, removed, and reconnected displays and resizes the application as needed without restarting the login. Mirroring across multiple GPUs, broader font and Unicode shaping, and broader terminal protocol coverage remain open.
+The DRM backend shares one console across displays on the selected graphics card. The largest output sets the terminal grid. Smaller displays fit the full console into their available space and preserve its proportions. FLT detects added, removed, and reconnected displays and resizes the application as needed without restarting the login. Mirroring across multiple GPUs, broader font and Unicode shaping, and broader terminal protocol coverage remain open.

@@ -327,34 +327,56 @@ struct SavedOutput {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Viewport {
-    x: usize,
-    y: usize,
+    source: (usize, usize),
     width: usize,
     height: usize,
 }
 
 impl Viewport {
-    fn new(
-        output: (usize, usize),
-        grid: (usize, usize),
-        cell: (usize, usize),
-        cursor: Option<usize>,
-    ) -> Self {
-        let axis = |pixels, cells: usize, step, focus: Option<usize>| {
-            let visible = cells.min(pixels / step);
-            let offset = focus.map_or(0, |point| {
-                (point + 1).saturating_sub(visible).min(cells - visible)
-            });
-            (offset * step, visible * step)
+    fn new(output: (usize, usize), source: (usize, usize)) -> Self {
+        let (sw, sh) = source;
+        let (dw, dh) = output;
+        let (width, height) = if sw <= dw && sh <= dh {
+            source
+        } else if dw * sh <= dh * sw {
+            (dw, (sh * dw / sw).max(1))
+        } else {
+            ((sw * dh / sh).max(1), dh)
         };
-        let (x, width) = axis(output.0, grid.0, cell.0, cursor.map(|pos| pos % grid.0));
-        let (y, height) = axis(output.1, grid.1, cell.1, cursor.map(|pos| pos / grid.0));
         Self {
-            x,
-            y,
+            source,
             width,
             height,
         }
+    }
+}
+
+struct Sample {
+    first: usize,
+    second: usize,
+    weight: u32,
+}
+
+impl Sample {
+    fn axis(source: usize, target: usize) -> Vec<Self> {
+        (0..target)
+            .map(|pixel| {
+                // Map pixel centers with eight fractional bits of precision.
+                let denominator = 2 * target;
+                let center = (2 * pixel + 1) * source - target;
+                let first = center / denominator;
+                let weight = ((center % denominator) * 256 + target) / denominator;
+                Self {
+                    first,
+                    second: if weight == 0 {
+                        first
+                    } else {
+                        (first + 1).min(source - 1)
+                    },
+                    weight: weight as u32,
+                }
+            })
+            .collect()
     }
 }
 
@@ -366,6 +388,8 @@ struct Output {
     fb: u32,
     mapping: Option<NonNull<u8>>,
     view: Viewport,
+    columns: Vec<Sample>,
+    rows: Vec<Sample>,
     repaint: bool,
 }
 
@@ -378,6 +402,8 @@ impl Output {
             fb: 0,
             mapping: None,
             view: Viewport::default(),
+            columns: Vec::new(),
+            rows: Vec::new(),
             repaint: true,
             buffer: DumbBuffer {
                 width: mode.width.into(),
@@ -388,21 +414,55 @@ impl Output {
         }
     }
 
+    fn set_viewport(&mut self, view: Viewport) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.repaint = true;
+        if (view.width, view.height) == view.source {
+            self.columns.clear();
+            self.rows.clear();
+        } else {
+            self.columns = Sample::axis(view.source.0, view.width);
+            self.rows = Sample::axis(view.source.1, view.height);
+        }
+    }
+
     fn write_rows(&self, start: usize, end: usize, stride: usize, pixels: &[u8]) {
-        let Viewport {
-            x,
-            y,
-            width,
-            height,
-        } = self.view;
+        let Viewport { width, height, .. } = self.view;
         let base = self.mapping.expect("live DRM mapping").as_ptr();
         let pitch = self.buffer.pitch as usize;
-        for row in start.max(y)..end.min(y + height) {
-            let source = row * stride + x * 4;
-            let line = &pixels[source..source + width * 4];
-            // The viewport is bounded by the canvas and the native scanout.
-            let dest = unsafe { base.add((row - y) * pitch) };
-            unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dest, line.len()) };
+        if self.rows.is_empty() {
+            for row in start..end.min(height) {
+                let source = row * stride;
+                let line = &pixels[source..source + width * 4];
+                let dest = unsafe { base.add(row * pitch) };
+                unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dest, line.len()) };
+            }
+            return;
+        }
+
+        // Include rows whose filtering samples overlap either edge of the update.
+        let first = self.rows.partition_point(|sample| sample.second < start);
+        let end = self.rows.partition_point(|sample| sample.first < end);
+        for (row, y) in self.rows.iter().enumerate().take(end).skip(first) {
+            let top = &pixels[y.first * stride..(y.first + 1) * stride];
+            let bottom = &pixels[y.second * stride..(y.second + 1) * stride];
+            // Validated scanout pitch and dimensions bound this row.
+            let dest = unsafe { core::slice::from_raw_parts_mut(base.add(row * pitch), width * 4) };
+            for (out, x) in dest.chunks_exact_mut(4).zip(&self.columns) {
+                let left = x.first * 4;
+                let right = x.second * 4;
+                for channel in 0..4 {
+                    let blend = |line: &[u8]| {
+                        u32::from(line[left + channel]) * (256 - x.weight)
+                            + u32::from(line[right + channel]) * x.weight
+                    };
+                    let value = blend(top) * (256 - y.weight) + blend(bottom) * y.weight;
+                    out[channel] = ((value + 32768) >> 16) as u8;
+                }
+            }
         }
     }
 
@@ -706,23 +766,14 @@ impl Drm {
         }
     }
 
-    pub fn set_viewports(
-        &mut self,
-        grid: (usize, usize),
-        cell: (usize, usize),
-        cursor: Option<usize>,
-    ) -> bool {
+    pub fn set_viewports(&mut self, content: (usize, usize)) -> bool {
         let mut changed = false;
         for output in &mut self.outputs {
             let size = (
                 usize::from(output.mode.width),
                 usize::from(output.mode.height),
             );
-            let view = Viewport::new(size, grid, cell, cursor);
-            if output.view != view {
-                output.view = view;
-                output.repaint = true;
-            }
+            output.set_viewport(Viewport::new(size, content));
             changed |= output.repaint;
         }
         changed
@@ -855,40 +906,30 @@ mod tests {
     }
 
     #[test]
-    fn mixed_outputs_use_the_largest_grid_and_native_cell_sizes() {
+    fn mixed_outputs_fit_the_largest_grid_without_upscaling() {
         let size = largest_output([(1920, 1080), (2560, 1440)].into_iter());
         assert_eq!(size, Some((2560, 1440)));
-        let grid = (232, 72);
-        let cell = (11, 20);
-        let small = Viewport::new((1920, 1080), grid, cell, None);
-        assert_eq!(
-            small,
-            Viewport {
-                x: 0,
-                y: 0,
-                width: 1914,
-                height: 1080
-            }
-        );
-        let cursor = Some(71 * 232 + 231);
-        let followed = Viewport::new((1920, 1080), grid, cell, cursor);
-        assert_eq!(
-            followed,
-            Viewport {
-                x: 638,
-                y: 360,
-                ..small
-            }
-        );
-        let large = Viewport::new((2560, 1440), grid, cell, cursor);
-        assert_eq!(
-            large,
-            Viewport {
-                x: 0,
-                y: 0,
-                width: 2552,
-                height: 1440
-            }
-        );
+        let source = (2552, 1440);
+        for (output, expected) in [
+            ((2560, 1440), source),
+            ((1920, 1080), (1914, 1080)),
+            ((640, 480), (640, 361)),
+            ((1000, 2000), (1000, 564)),
+        ] {
+            let view = Viewport::new(output, source);
+            assert_eq!((view.width, view.height), expected);
+            assert_eq!(view.source, source);
+        }
+    }
+
+    #[test]
+    fn scaled_updates_cover_both_rows_at_a_filter_boundary() {
+        let rows = Sample::axis(4, 3);
+        let start = rows.partition_point(|sample| sample.second < 1);
+        let end = rows.partition_point(|sample| sample.first < 2);
+        assert_eq!(start..end, 0..2);
+        let half = Sample::axis(4, 2);
+        assert_eq!((half[0].first, half[0].second, half[0].weight), (0, 1, 128));
+        assert_eq!((half[1].first, half[1].second, half[1].weight), (2, 3, 128));
     }
 }

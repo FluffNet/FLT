@@ -522,11 +522,9 @@ impl Display {
         let cursor = terminal.cursor_position();
         let selection = terminal.selection_range();
         let mut updated = match &mut self.target {
-            DisplayTarget::Drm(drm) => drm.set_viewports(
-                (terminal.cols, terminal.rows),
-                (font.width, font.height),
-                cursor,
-            ),
+            DisplayTarget::Drm(drm) => {
+                drm.set_viewports((terminal.cols * font.width, terminal.rows * font.height))
+            }
             DisplayTarget::Framebuffer { .. } => false,
         };
         for y in 0..terminal.rows {
