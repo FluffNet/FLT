@@ -1,3 +1,4 @@
+use crate::mouse;
 use alloc::{format, vec, vec::Vec};
 
 const HISTORY: usize = 4096;
@@ -162,6 +163,7 @@ pub struct Terminal {
     pub cursor: bool,
     pub bracketed_paste: bool,
     pub application_cursor: bool,
+    pub mouse: mouse::Modes,
     pub autowrap: bool,
     pub selection: Option<(usize, usize)>,
 }
@@ -188,6 +190,7 @@ impl Terminal {
             cursor: true,
             bracketed_paste: false,
             application_cursor: false,
+            mouse: mouse::Modes::default(),
             autowrap: true,
             selection: None,
         }
@@ -226,6 +229,10 @@ impl Terminal {
 
     pub fn cursor_position(&self) -> Option<usize> {
         (self.cursor && self.offset == 0).then_some(self.screen.y * self.cols + self.screen.x)
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        self.primary.is_some()
     }
 
     pub fn scroll_view(&mut self, amount: isize) {
@@ -592,8 +599,12 @@ impl Terminal {
                             }
                         }
                         2004 => self.bracketed_paste = enable,
-                        _ => {}
+                        _ => self.mouse.update(command, mode),
                     }
+                }
+            } else if matches!(command, b's' | b'r') {
+                for &mode in args {
+                    self.mouse.update(command, mode);
                 }
             }
             return;

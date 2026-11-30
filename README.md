@@ -20,8 +20,9 @@ The bundled font includes DejaVu Sans Mono for additional glyphs, box drawing an
 
 ## Local clipboard
 
-- Left-drag to highlight visible console text.
+- Left-drag to highlight visible console text. Apps that request mouse tracking receive mouse clicks, drags, and wheel events. Hold Shift while dragging in those apps to select console text for FLT's clipboard.
 - Press Ctrl+Shift+C to save the selection. Press Ctrl+Shift+V or middle-click to paste it at the input cursor.
+- While an app has mouse tracking on, hold Shift for FLT's middle-click paste. Ctrl+wheel changes the console font size.
 - A login gets one clipboard entry. It is allocated on demand, capped at 100 MiB and replaced on the next successful copy. The current selection UI covers the visible screen.
 - Clipboard pages are locked to keep them out of swap and excluded from process dumps. FLT refuses a copy if it cannot lock the pages. The clipboard has no files, history, or sharing API. FLT wipes the buffer when it is replaced or the login exits.
 - SSH uses the terminal running the SSH client. Local FLT clipboard data is accessible to privileged system administrators. Pasted text becomes normal terminal input and is subject to the receiving program's behavior.

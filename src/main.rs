@@ -17,6 +17,7 @@ mod drm;
 mod input;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod linux;
+mod mouse;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod os;
 #[cfg(all(not(test), target_os = "none"))]

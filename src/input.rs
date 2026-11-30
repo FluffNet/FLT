@@ -1,4 +1,5 @@
 use crate::linux::{Vt, axis_range, is_pointer_device};
+use crate::mouse::{self, Action, Button};
 use crate::os::{self as io, File, NONBLOCK};
 use alloc::{collections::BTreeSet, format, vec::Vec};
 
@@ -6,7 +7,12 @@ const SCROLL_LOCK: u8 = 1;
 const NUM_LOCK: u8 = 2;
 const CAPS_LOCK: u8 = 4;
 const POINTER_IDLE_MS: u64 = 2000;
-const BTN_LEFT: u16 = 272;
+const MOUSE_BUTTONS: [(u16, Button); 3] = [
+    (272, Button::Left),
+    (273, Button::Right),
+    (274, Button::Middle),
+];
+const MODIFIERS: [u8; 3] = [mouse::SHIFT, mouse::ALT, mouse::CONTROL];
 
 #[derive(Debug)]
 pub enum Event {
@@ -17,6 +23,7 @@ pub enum Event {
     ResetZoom,
     Scroll(isize),
     Switch(u16),
+    Mouse(Action, u8),
     Move,
     Select(bool),
 }
@@ -38,6 +45,41 @@ struct Device {
     pressed: BTreeSet<u16>,
     x: Option<(i32, i32)>,
     y: Option<(i32, i32)>,
+    motion_pending: bool,
+}
+
+fn modifier_index(code: u16) -> Option<usize> {
+    match code {
+        42 | 54 => Some(0),
+        56 | 100 => Some(1),
+        29 | 97 => Some(2),
+        _ => None,
+    }
+}
+
+fn modifier_mask(counts: &[usize; 3]) -> u8 {
+    counts.iter().zip(MODIFIERS).fold(
+        0,
+        |mask, (&count, flag)| if count == 0 { mask } else { mask | flag },
+    )
+}
+
+impl Device {
+    fn release_input(&mut self, modifiers: &mut [usize; 3], mut release: impl FnMut(Button, u8)) {
+        for key in &self.pressed {
+            if let Some(index) = modifier_index(*key) {
+                modifiers[index] -= 1;
+            }
+        }
+        let mask = modifier_mask(modifiers);
+        for (code, button) in MOUSE_BUTTONS {
+            if self.pressed.contains(&code) {
+                release(button, mask);
+            }
+        }
+        self.pressed.clear();
+        self.motion_pending = false;
+    }
 }
 
 impl Devices {
@@ -124,6 +166,7 @@ impl Devices {
                 pressed: BTreeSet::new(),
                 x,
                 y,
+                motion_pending: false,
             });
         });
     }
@@ -142,6 +185,12 @@ impl Devices {
             self.polls_until_scan = 50;
         }
         self.polls_until_scan -= 1;
+        let mut modifiers = [0; 3];
+        for device in &self.devices {
+            for index in device.pressed.iter().filter_map(|&key| modifier_index(key)) {
+                modifiers[index] += 1;
+            }
+        }
         for device in &mut self.devices {
             for _ in 0..8 {
                 let size = match device.file.read(&mut bytes) {
@@ -153,9 +202,14 @@ impl Devices {
                                 self.pointer_source = None;
                                 self.pointer_deadline = None;
                             }
-                            if active && device.pressed.contains(&BTN_LEFT) {
-                                handle(Event::Select(false), self.pointer);
-                            }
+                            device.release_input(&mut modifiers, |button, mask| {
+                                if active {
+                                    handle(
+                                        Event::Mouse(Action::Button(button, false), mask),
+                                        self.pointer,
+                                    );
+                                }
+                            });
                         }
                         break;
                     }
@@ -168,34 +222,63 @@ impl Devices {
                     let code = u16::from_ne_bytes([event[18], event[19]]);
                     let value = i32::from_ne_bytes(event[20..24].try_into().unwrap());
                     if !active || (kind, code) == (0, 3) {
-                        device.pressed.clear();
+                        device.release_input(&mut modifiers, |button, mask| {
+                            if active {
+                                handle(
+                                    Event::Mouse(Action::Button(button, false), mask),
+                                    self.pointer,
+                                );
+                            }
+                        });
                         continue;
                     }
                     let result = match (kind, code) {
-                        (1, BTN_LEFT) => {
-                            if value == 0 {
-                                device.pressed.remove(&code);
-                            } else {
-                                device.pressed.insert(code);
-                            }
-                            Some(Event::Select(value != 0))
+                        (0, 0) if device.motion_pending => {
+                            device.motion_pending = false;
+                            Some(Event::Mouse(Action::Move, modifier_mask(&modifiers)))
                         }
-                        (1, 274) if value == 1 => Some(Event::Paste),
+                        (1, 272..=274) if (0..=1).contains(&value) => {
+                            let changed = if value == 0 {
+                                device.pressed.remove(&code)
+                            } else {
+                                device.pressed.insert(code)
+                            };
+                            let button = MOUSE_BUTTONS[(code - 272) as usize].1;
+                            changed.then(|| {
+                                Event::Mouse(
+                                    Action::Button(button, value != 0),
+                                    modifier_mask(&modifiers),
+                                )
+                            })
+                        }
                         (1, 1..=255) => {
                             let is_modifier =
                                 matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126);
                             if value != 0 && !is_modifier {
                                 self.pointer_deadline = None;
                             }
-                            self.keyboard.key(
+                            let previously_pressed = device.pressed.contains(&code);
+                            let event = self.keyboard.key(
                                 vt,
                                 &mut device.pressed,
                                 code,
                                 value,
                                 application_cursor,
-                            )
+                            );
+                            if let Some(index) = modifier_index(code) {
+                                let pressed = device.pressed.contains(&code);
+                                modifiers[index] = modifiers[index] + usize::from(pressed)
+                                    - usize::from(previously_pressed);
+                            }
+                            event
                         }
-                        (2, 8) => Some(Event::Scroll(value.clamp(-16, 16) as isize * 3)),
+                        (2, 6 | 8) if value != 0 => Some(Event::Mouse(
+                            Action::Wheel {
+                                steps: value.clamp(-16, 16) as i8,
+                                horizontal: code == 6,
+                            },
+                            modifier_mask(&modifiers),
+                        )),
                         (2 | 3, 0 | 1) if device.is_pointer => {
                             let axis = code as usize;
                             let limit = if axis == 0 { self.size.0 } else { self.size.1 };
@@ -232,7 +315,8 @@ impl Devices {
                             }
                             self.pointer_source = Some(device.index);
                             self.pointer_deadline = pointer_deadline();
-                            Some(Event::Move)
+                            device.motion_pending = true;
+                            None
                         }
                         _ => None,
                     };

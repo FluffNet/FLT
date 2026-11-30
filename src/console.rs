@@ -3,6 +3,7 @@ use crate::input::{Devices, Event};
 use crate::linux::{
     CLIPBOARD_LIMIT, Clipboard, Display, Vt, login_pty, protect_process, resize_pty,
 };
+use crate::mouse::{Local, Mouse, Position};
 use crate::os::{self as io, File};
 use crate::terminal::Terminal;
 use alloc::collections::VecDeque;
@@ -95,14 +96,14 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
     let mut clipboard: Option<Clipboard> = None;
     let mut paste: Option<Paste> = None;
     let mut queue = VecDeque::new();
-    let mut dragging = false;
+    let mut mouse = Mouse::default();
     let mut was_active = false;
     let mut painted_pointer = None;
     let mut output = [0u8; 8192];
 
     while !STOP.load(Relaxed) && child.try_wait()?.is_none() {
         if RELEASE.swap(false, Relaxed) {
-            dragging = false;
+            mouse.cancel(terminal.mouse, |report| enqueue(&mut queue, report));
             devices.hide_pointer();
             display.pause();
             vt.acknowledge_switch(false)?;
@@ -154,6 +155,40 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                     (y / font.height).min(terminal.rows - 1) * terminal.cols
                         + (x / font.width).min(terminal.cols - 1)
                 });
+                let event = match event {
+                    Event::Mouse(action, modifiers) => {
+                        let position = point.zip(pointer).map(|((x, y), index)| Position {
+                            cell: (index % terminal.cols + 1, index / terminal.cols + 1),
+                            pixel: (x + 1, y + 1),
+                        });
+                        match mouse.route(terminal.mouse, action, modifiers, position, |report| {
+                            enqueue(&mut queue, report)
+                        }) {
+                            Some(Local::Select(pressed)) => Event::Select(pressed),
+                            Some(Local::ExtendSelection) => Event::Move,
+                            Some(Local::Paste) => Event::Paste,
+                            Some(Local::Scroll(steps))
+                                if terminal.mouse.alternate_scroll
+                                    && terminal.alternate_screen() =>
+                            {
+                                let arrow: &[u8] = match (steps > 0, terminal.application_cursor) {
+                                    (true, true) => b"\x1bOA",
+                                    (false, true) => b"\x1bOB",
+                                    (true, false) => b"\x1b[A",
+                                    (false, false) => b"\x1b[B",
+                                };
+                                for _ in 0..usize::from(steps.unsigned_abs()) * 3 {
+                                    enqueue(&mut queue, arrow);
+                                }
+                                return;
+                            }
+                            Some(Local::Scroll(steps)) => Event::Scroll(isize::from(steps) * 3),
+                            Some(Local::Zoom(steps)) => Event::Zoom(steps),
+                            None => return,
+                        }
+                    }
+                    _ => event,
+                };
                 match event {
                     Event::Text(text) => {
                         terminal.follow_output();
@@ -189,7 +224,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                         terminal.follow_output();
                     }
                     Event::Scroll(rows) => {
-                        dragging = false;
+                        mouse.stop_selecting();
                         terminal.scroll_view(if rows == isize::MAX {
                             terminal.rows as isize
                         } else if rows == isize::MIN {
@@ -206,11 +241,9 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                     }
                     Event::ResetZoom => requested_zoom = DEFAULT_ZOOM.clamp(min_zoom, max_zoom),
                     Event::Select(true) => {
-                        dragging = pointer.is_some();
                         terminal.selection = pointer.map(|cell| (cell, cell));
                     }
-                    Event::Select(false) => dragging = false,
-                    Event::Move if dragging => {
+                    Event::Move => {
                         if let (Some((start, _)), Some(end)) = (terminal.selection, pointer) {
                             terminal.selection = Some((start, end));
                         }
@@ -233,7 +266,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                     devices.resize(next_size.0, next_size.1);
                     zoom_levels = next_levels;
                     zoom = requested_zoom;
-                    dragging = false;
+                    mouse.stop_selecting();
                     redraw = true;
                 }
                 Err(error) => io::log(format_args!("flt: resize terminal: {error}")),
