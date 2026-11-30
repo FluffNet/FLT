@@ -88,6 +88,7 @@ pub enum ErrorKind {
     InvalidInput,
     PermissionDenied,
     ResourceBusy,
+    VtInUse,
     Unsupported,
     NotFound,
     WouldBlock,

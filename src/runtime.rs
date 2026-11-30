@@ -36,7 +36,11 @@ extern "C" fn flt_start(argc: usize, argv: *const *const c_char) -> ! {
     let result = unsafe { os::args(argc, argv) }.and_then(crate::console::run);
     if let Err(error) = result {
         os::log(format_args!("flt: {error}"));
-        os::exit(1);
+        os::exit(if error.kind() == os::ErrorKind::VtInUse {
+            77
+        } else {
+            1
+        });
     }
     os::exit(0);
 }

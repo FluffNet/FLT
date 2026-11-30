@@ -77,8 +77,8 @@ impl Vt {
         read_ioctl(&device, VT_GETMODE, &mut old_vt)?;
         if old_mode != 0 || old_vt.mode != 0 {
             return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "VT is already in graphics mode",
+                io::ErrorKind::VtInUse,
+                "VT is already owned by a graphics session or console process",
             ));
         }
         Ok(Self {
@@ -152,11 +152,13 @@ impl Vt {
             Ok(font) => font,
             Err(error) => {
                 io::log(format_args!(
-                    "flt: kernel font unavailable ({error}), using built-in bitmap"
+                    "flt: kernel fallback font unavailable ({error}), using built-in fallback"
                 ));
                 Font::builtin()
             }
         };
+        font.width = crate::dejavu::WIDTH;
+        font.height = crate::dejavu::HEIGHT;
         font.fallback = match Bitmap::load("/etc/flt/unifont.hex") {
             Ok(fallback) => {
                 io::log(format_args!(
@@ -171,6 +173,10 @@ impl Vt {
                 None
             }
         };
+        io::log(format_args!(
+            "flt: DejaVu Sans Mono {}x{}",
+            font.width, font.height
+        ));
         font
     }
 
@@ -229,6 +235,8 @@ impl Vt {
         Ok(Font {
             width: op.width as usize,
             height: op.height as usize,
+            bitmap_width: op.width as usize,
+            bitmap_height: op.height as usize,
             bytes,
             glyphs,
             fallback: None,
@@ -246,6 +254,8 @@ impl Drop for Vt {
 pub struct Font {
     pub width: usize,
     pub height: usize,
+    bitmap_width: usize,
+    bitmap_height: usize,
     bytes: Vec<u8>,
     glyphs: BTreeMap<char, usize>,
     fallback: Option<Bitmap>,
@@ -270,6 +280,8 @@ impl Font {
         Self {
             width: 8,
             height: 16,
+            bitmap_width: 8,
+            bitmap_height: 16,
             bytes,
             glyphs,
             fallback: None,
@@ -277,7 +289,9 @@ impl Font {
     }
 
     fn bit(&self, glyph: usize, x: usize, y: usize) -> bool {
-        let pitch = self.width.div_ceil(8);
+        let pitch = self.bitmap_width.div_ceil(8);
+        let x = x * self.bitmap_width / self.width;
+        let y = y * self.bitmap_height / self.height;
         self.bytes[(glyph * 32 + y) * pitch + x / 8] & (0x80 >> (x % 8)) != 0
     }
 }
@@ -522,8 +536,13 @@ impl Display {
                     ch
                 };
                 let wide = span != 1;
+                let gray = if wide {
+                    None
+                } else {
+                    crate::dejavu::glyph(base, bold)
+                };
                 let primary = font.glyphs.get(&base).copied();
-                let glyph = if primary.is_none() {
+                let glyph = if gray.is_none() && primary.is_none() {
                     font.fallback.as_ref().and_then(|font| font.glyph(base))
                 } else {
                     None
@@ -531,6 +550,13 @@ impl Display {
                 let primary = primary
                     .or_else(|| font.glyphs.get(&'?').copied())
                     .unwrap_or(0);
+                let gray_marks = marks.map(|mark| {
+                    if mark == '\0' {
+                        None
+                    } else {
+                        crate::dejavu::glyph(mark, bold)
+                    }
+                });
                 let overlays = marks.map(|mark| {
                     if mark == '\0' {
                         return (None, None);
@@ -557,15 +583,39 @@ impl Display {
                                 span != 0 && font.bit(primary, column, dy)
                             }
                         };
-                        let set = bit(offset_x)
-                            || bold && offset_x > 0 && bit(offset_x - 1)
-                            || overlays.iter().any(|&(index, glyph)| {
-                                index.is_some_and(|index| font.bit(index, dx, dy))
-                                    || glyph.is_some_and(|glyph| {
-                                        glyph.bit(dx, dy, font.width, font.height, false)
-                                    })
-                            });
-                        self.bytes[offset..offset + 4].copy_from_slice(if set { &fg } else { &bg });
+                        let index = dy * font.width + dx;
+                        let mut coverage = if let Some(gray) = gray {
+                            gray[index]
+                        } else if bit(offset_x) || bold && offset_x > 0 && bit(offset_x - 1) {
+                            255
+                        } else {
+                            0
+                        };
+                        for (gray, (bitmap, glyph)) in gray_marks.iter().zip(overlays) {
+                            if let Some(gray) = gray {
+                                coverage = coverage.max(gray[index]);
+                            } else if bitmap.is_some_and(|index| font.bit(index, dx, dy))
+                                || glyph.is_some_and(|glyph| {
+                                    glyph.bit(dx, dy, font.width, font.height, false)
+                                })
+                            {
+                                coverage = 255;
+                            }
+                        }
+                        let color = match coverage {
+                            0 => bg,
+                            255 => fg,
+                            alpha => {
+                                let alpha = u16::from(alpha);
+                                core::array::from_fn(|channel| {
+                                    ((u16::from(fg[channel]) * alpha
+                                        + u16::from(bg[channel]) * (255 - alpha)
+                                        + 127)
+                                        / 255) as u8
+                                })
+                            }
+                        };
+                        self.bytes[offset..offset + 4].copy_from_slice(&color);
                     }
                 }
             }

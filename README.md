@@ -2,13 +2,13 @@
 
 Based on [KMSCON](https://github.com/kmscon/kmscon). FLT is an independent Rust implementation of a local Linux virtual console for Fluff Linux and Fluff Linux Server.
 
-FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input and detects newly connected input devices, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses the kernel console font and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
+FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input and detects newly connected input devices, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses bundled, antialiased DejaVu Sans Mono at the same 11×20 cell size as the KMSCON VM and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
 
 The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
 ## Optional Unicode fallback font
 
-FLT uses the kernel console font when available. If the kernel cannot export a font, FLT uses its embedded public-domain bitmap for ASCII, box drawing, and block graphics. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
+FLT uses its bundled DejaVu Sans Mono by default. Additional glyphs can come from the kernel font, the built-in VGA bitmap, or the optional HEX font. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
 
 ## Local clipboard
 
@@ -32,7 +32,7 @@ Both targets produce Linux ELF executables that use the Linux syscall ABI. On Li
 
 For a temporary VM test, copy the binary to a root-owned directory before executing it as root, then run it with `--vt 8` on an unused console and switch there with `chvt 8`. Keep an SSH connection or a separate working console available. Ctrl+Alt+F1 switches back to tty1 when supported by the keyboard. Ending the login exits the standalone process. No system defaults are changed by this test.
 
-The optional systemd template expects the binary at `/usr/bin/flt`. It starts a new login when the previous one exits and starts the stock getty if FLT fails. The template has no default boot target. Keep the stock console available while testing.
+The distribution template `fltvt@.service` accepts `ttyN` instances and leaves occupied graphics VTs alone. Install its `fltvt@tty1.service.d` drop-in alongside it to reserve tty1 when a display manager is installed. The manual `flt@.service` template expects the binary at `/usr/bin/flt`. It starts a new login when the previous one exits and starts the stock getty if FLT fails. The template has no default boot target. Keep the stock console available while testing.
 
 ## Current limits
 

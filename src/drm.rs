@@ -651,8 +651,6 @@ impl Drm {
             let width = usize::from(output.mode.width);
             let height = usize::from(output.mode.height);
             let (w, h) = fit_canvas(self.width, self.height, width, height);
-            let x = (width - w) / 2;
-            let y = (height - h) / 2;
             let pitch = output.buffer.pitch as usize;
             let from = (start * h).div_ceil(self.height);
             let to = (end * h).div_ceil(self.height);
@@ -660,7 +658,7 @@ impl Drm {
                 let source = row * self.height / h;
                 let src = &pixels[source * line..(source + 1) * line];
                 // These coordinates fit inside the validated scanout dimensions.
-                let dest = unsafe { map.as_ptr().add((y + row) * pitch + x * 4) };
+                let dest = unsafe { map.as_ptr().add(row * pitch) };
                 if w == self.width {
                     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dest, line) };
                 } else {

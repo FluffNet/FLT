@@ -55,6 +55,8 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
         ));
     }
     let number = number
+        .strip_prefix("tty")
+        .unwrap_or(number)
         .parse()
         .ok()
         .filter(|n| (1..=63).contains(n))
