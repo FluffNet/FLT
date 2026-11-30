@@ -36,4 +36,4 @@ The optional systemd template expects the binary at `/usr/bin/flt`. It starts a 
 
 ## Current limits
 
-The current DRM backend drives one connected display using software rendering. FLT still needs multi-monitor support, broader font coverage and Unicode shaping and terminal protocol coverage, and hardware tests across both architectures. Keep it on a spare VT until those have been validated.
+The DRM backend mirrors one console across displays connected to the selected graphics card at startup. FLT keeps each display at its own mode and centers a canvas sized to fit every display. Display hotplug, mirroring across multiple GPUs, broader font and Unicode shaping, and broader terminal protocol coverage remain open.
