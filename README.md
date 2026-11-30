@@ -16,7 +16,7 @@ The mouse pointer appears when FLT detects a pointer device or when you move it.
 
 ## Optional Unicode fallback font
 
-The bundled font includes DejaVu Sans Mono for additional glyphs, box drawing and combining marks. Additional glyphs can come from the kernel font, the built-in VGA bitmap, or the optional HEX font. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open. Include the [Hack](assets/Hack-LICENSE) and [DejaVu](assets/DejaVu-LICENSE) font notices when distributing the binary.
+The bundled font includes DejaVu Sans Mono for additional glyphs, box drawing and combining marks. FLT draws Unicode Braille patterns at the current text size, including the characters btop uses for graphs. Additional glyphs can come from the kernel font, the built-in VGA bitmap, or the optional HEX font. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open. Include the [Hack](assets/Hack-LICENSE) and [DejaVu](assets/DejaVu-LICENSE) font notices when distributing the binary.
 
 ## Local clipboard
 
@@ -44,4 +44,4 @@ The distribution template `fltvt@.service` accepts `ttyN` instances and leaves o
 
 ## Current limits
 
-The DRM backend mirrors one console across displays on the selected graphics card. FLT detects added, removed, and reconnected outputs without restarting the login. It preserves the terminal grid and scales the canvas down if a smaller display joins. Mirroring across multiple GPUs, broader font and Unicode shaping, and broader terminal protocol coverage remain open.
+The DRM backend shares one console across displays on the selected graphics card. The largest output sets the terminal grid. Each monitor shows as many cells as fit at the current font size, and smaller views follow the text cursor when it is visible. FLT detects added, removed, and reconnected displays and resizes the application as needed without restarting the login. Mirroring across multiple GPUs, broader font and Unicode shaping, and broader terminal protocol coverage remain open.

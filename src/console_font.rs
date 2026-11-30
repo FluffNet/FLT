@@ -1,7 +1,7 @@
 // Hack 3.003 regular and bold, rasterized at 18 pixels on an 11x20 cell.
 // DejaVu Sans Mono supplies additional glyphs, box drawing and combining marks.
 // See the font licenses in assets/.
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use core::ops::RangeInclusive;
 
 pub const WIDTH: usize = 11;
@@ -39,6 +39,7 @@ pub fn zoom_range(width: usize, height: usize) -> Option<RangeInclusive<usize>> 
 pub struct Glyphs {
     pixels: usize,
     zoomed: Vec<u8>,
+    braille: Vec<u8>,
 }
 
 impl Glyphs {
@@ -46,15 +47,17 @@ impl Glyphs {
         Self {
             pixels: PIXELS,
             zoomed: Vec::new(),
+            braille: Vec::new(),
         }
     }
 
     pub fn set_zoom(&mut self, zoom: usize) {
         *self = Self::new();
+        let (width, height) = ZOOM_SIZES[zoom];
+        self.braille = braille_masks(width, height);
         if zoom == DEFAULT_ZOOM {
             return;
         }
-        let (width, height) = ZOOM_SIZES[zoom];
         self.pixels = width * height;
         let expanded = (DATA.len() / ENTRY) * self.pixels * 2;
         self.zoomed.reserve_exact(expanded);
@@ -84,6 +87,10 @@ impl Glyphs {
     }
 
     pub fn glyph(&self, ch: char, bold: bool) -> Option<&[u8]> {
+        if ('\u{2800}'..='\u{28ff}').contains(&ch) {
+            let offset = (ch as usize - 0x2800) * self.pixels;
+            return self.braille.get(offset..offset + self.pixels);
+        }
         let index = glyph_index(ch)?;
         let face = usize::from(bold);
         let (data, offset) = if self.zoomed.is_empty() {
@@ -93,6 +100,32 @@ impl Glyphs {
         };
         Some(&data[offset..offset + self.pixels])
     }
+}
+
+fn braille_masks(width: usize, height: usize) -> Vec<u8> {
+    // Unicode orders dots 1–3 down the left, 4–6 down the right, then 7 and 8.
+    const DOTS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
+    let dot_width = (width / 4).max(1);
+    let dot_height = (height / 8).max(1);
+    let mut dots = vec![0; width * height];
+    for (row, pair) in DOTS.iter().enumerate() {
+        let y = (row * height / 4 + (row + 1) * height / 4 - dot_height) / 2;
+        for (col, &dot) in pair.iter().enumerate() {
+            let x = (col * width / 2 + (col + 1) * width / 2 - dot_width) / 2;
+            for dy in y..y + dot_height {
+                let start = dy * width + x;
+                dots[start..start + dot_width].fill(dot);
+            }
+        }
+    }
+    let mut masks = Vec::with_capacity(dots.len() * 256);
+    for pattern in 0..=255 {
+        masks.extend(
+            dots.iter()
+                .map(|&dot| if dot & pattern == 0 { 0 } else { 255 }),
+        );
+    }
+    masks
 }
 
 fn glyph_index(ch: char) -> Option<usize> {
@@ -167,5 +200,36 @@ mod tests {
         let eight_k = zoom_range(7680, 4320).unwrap();
         assert!(!eight_k.contains(&DEFAULT_ZOOM));
         assert_eq!(ZOOM_SIZES[*eight_k.end()], (44, 80));
+    }
+
+    #[test]
+    fn braille_graphs_have_all_patterns_at_native_sizes() {
+        let mut glyphs = Glyphs::new();
+        for level in [DEFAULT_ZOOM, ZOOM_SIZES.len() - 1] {
+            let (width, height) = ZOOM_SIZES[level];
+            glyphs.set_zoom(level);
+            for pattern in 0..=255u32 {
+                let ch = char::from_u32(0x2800 + pattern).unwrap();
+                let glyph = glyphs.glyph(ch, false).unwrap();
+                assert_eq!(glyph.len(), width * height);
+                assert_eq!(glyph, glyphs.glyph(ch, true).unwrap());
+                assert_eq!(
+                    glyph.iter().filter(|&&alpha| alpha != 0).count(),
+                    pattern.count_ones() as usize * (width / 4) * (height / 8)
+                );
+            }
+            let top_left = glyphs.glyph('\u{2801}', false).unwrap();
+            assert!(
+                top_left[..width * (height / 4)]
+                    .iter()
+                    .any(|&alpha| alpha != 0)
+            );
+            let bottom_right = glyphs.glyph('\u{2880}', false).unwrap();
+            assert!(
+                bottom_right[..width * (height * 3 / 4)]
+                    .iter()
+                    .all(|&alpha| alpha == 0)
+            );
+        }
     }
 }

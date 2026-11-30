@@ -77,15 +77,13 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
         io::sleep_ms(10);
     }
     let mut display = Display::open(vt.is_active()?)?;
-    let zoom_range = zoom_range(display.width, display.height).ok_or_else(|| {
+    let mut zoom_levels = zoom_range(display.width, display.height).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported framebuffer/font dimensions",
         )
     })?;
-    let (min_zoom, max_zoom) = (*zoom_range.start(), *zoom_range.end());
-    let default_zoom = DEFAULT_ZOOM.clamp(min_zoom, max_zoom);
-    let mut zoom = default_zoom;
+    let mut zoom = DEFAULT_ZOOM.clamp(*zoom_levels.start(), *zoom_levels.end());
     font.set_zoom(zoom);
     io::log(format_args!("flt: Hack {}x{}", font.width, font.height));
     let cols = display.width / font.width;
@@ -117,6 +115,18 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
         let active = vt.is_active()?;
         let mut redraw = active && (display.check_hotplug() || !was_active || acquire);
         let mut dirty = redraw;
+        let size = (display.width, display.height);
+        let mut next_size = size;
+        let mut next_levels = zoom_levels.clone();
+        let preferred = display.preferred_size();
+        if active
+            && preferred != size
+            && let Some(levels) = zoom_range(preferred.0, preferred.1)
+        {
+            next_size = preferred;
+            next_levels = levels;
+        }
+        let (min_zoom, max_zoom) = (*next_levels.start(), *next_levels.end());
         for _ in 0..8 {
             match pty.read(&mut output) {
                 Ok(0) => break,
@@ -131,7 +141,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             }
         }
         let mut switch = None;
-        let mut requested_zoom = zoom;
+        let mut requested_zoom = zoom.clamp(min_zoom, max_zoom);
         devices.poll(
             active && was_active && !acquire,
             terminal.application_cursor,
@@ -194,7 +204,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                             .saturating_add_signed(step.into())
                             .clamp(min_zoom, max_zoom);
                     }
-                    Event::ResetZoom => requested_zoom = default_zoom,
+                    Event::ResetZoom => requested_zoom = DEFAULT_ZOOM.clamp(min_zoom, max_zoom),
                     Event::Select(true) => {
                         dragging = pointer.is_some();
                         terminal.selection = pointer.map(|cell| (cell, cell));
@@ -210,14 +220,18 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                 dirty = true;
             },
         );
-        if requested_zoom != zoom && !RELEASE.load(Relaxed) {
+        if active && (next_size != size || requested_zoom != zoom) && !RELEASE.load(Relaxed) {
             let (width, height) = ZOOM_SIZES[requested_zoom];
-            let cols = display.width / width;
-            let rows = display.height / height;
-            match resize_pty(&pty, cols, rows, display.width, display.height) {
+            let (cols, rows) = (next_size.0 / width, next_size.1 / height);
+            match resize_pty(&pty, cols, rows, next_size.0, next_size.1) {
                 Ok(()) => {
                     terminal.resize(cols, rows);
-                    font.set_zoom(requested_zoom);
+                    if requested_zoom != zoom {
+                        font.set_zoom(requested_zoom);
+                    }
+                    display.resize(next_size.0, next_size.1);
+                    devices.resize(next_size.0, next_size.1);
+                    zoom_levels = next_levels;
                     zoom = requested_zoom;
                     dragging = false;
                     redraw = true;
@@ -255,7 +269,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             (y / font.height).min(terminal.rows - 1) * terminal.cols
                 + (x / font.width).min(terminal.cols - 1)
         });
-        if active && (dirty || pointer != painted_pointer) && !RELEASE.load(Relaxed) {
+        if active && (dirty || redraw || pointer != painted_pointer) && !RELEASE.load(Relaxed) {
             display.paint(&font, &terminal, pointer, redraw)?;
             painted_pointer = pointer;
         }

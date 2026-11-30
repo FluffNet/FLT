@@ -69,6 +69,14 @@ impl Devices {
         self.pointer_deadline = None;
     }
 
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.size = (width, height);
+        if let Some((x, y)) = &mut self.pointer {
+            *x = (*x).min(width - 1);
+            *y = (*y).min(height - 1);
+        }
+    }
+
     pub fn visible_pointer(&mut self) -> Option<(usize, usize)> {
         if self
             .pointer_deadline

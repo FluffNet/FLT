@@ -385,7 +385,7 @@ impl Display {
         if active {
             match crate::drm::Drm::open() {
                 Ok(drm) => {
-                    let (width, height) = (drm.width(), drm.height());
+                    let (width, height) = drm.size().expect("DRM has a connected output");
                     io::log(format_args!("flt: DRM/KMS display {width}x{height}"));
                     return Ok(Self::new(DisplayTarget::Drm(drm), width, height));
                 }
@@ -425,6 +425,24 @@ impl Display {
         match &mut self.target {
             DisplayTarget::Drm(drm) => drm.check_hotplug(),
             DisplayTarget::Framebuffer { .. } => false,
+        }
+    }
+
+    pub fn preferred_size(&self) -> (usize, usize) {
+        if let DisplayTarget::Drm(drm) = &self.target
+            && let Some(size) = drm.size()
+        {
+            return size;
+        }
+        (self.width, self.height)
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        if (self.width, self.height) != (width, height) {
+            self.bytes = Vec::new();
+            self.bytes = vec![0; width * height * 4];
+            self.painted_rows.clear();
+            (self.width, self.height) = (width, height);
         }
     }
 
@@ -503,7 +521,14 @@ impl Display {
         self.painted_rows.resize_with(terminal.rows, Vec::new);
         let cursor = terminal.cursor_position();
         let selection = terminal.selection_range();
-        let mut updated = false;
+        let mut updated = match &mut self.target {
+            DisplayTarget::Drm(drm) => drm.set_viewports(
+                (terminal.cols, terminal.rows),
+                (font.width, font.height),
+                cursor,
+            ),
+            DisplayTarget::Framebuffer { .. } => false,
+        };
         for y in 0..terminal.rows {
             let first = y * terminal.cols;
             let last = first + terminal.cols - 1;
@@ -657,7 +682,7 @@ impl Display {
             self.flush_lines(terminal.rows * font.height, self.height)?;
         }
         if updated && let DisplayTarget::Drm(drm) = &mut self.target {
-            drm.present()?;
+            drm.present(self.width * 4, &self.bytes)?;
         }
         Ok(())
     }
@@ -668,7 +693,7 @@ impl Display {
         }
         let line = self.width * 4;
         match &mut self.target {
-            DisplayTarget::Drm(drm) => drm.write_rows(start, end, &self.bytes),
+            DisplayTarget::Drm(drm) => drm.write_rows(start, end, line, &self.bytes),
             DisplayTarget::Framebuffer {
                 file, pitch, base, ..
             } => {

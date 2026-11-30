@@ -325,6 +325,39 @@ struct SavedOutput {
     connectors: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Viewport {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Viewport {
+    fn new(
+        output: (usize, usize),
+        grid: (usize, usize),
+        cell: (usize, usize),
+        cursor: Option<usize>,
+    ) -> Self {
+        let axis = |pixels, cells: usize, step, focus: Option<usize>| {
+            let visible = cells.min(pixels / step);
+            let offset = focus.map_or(0, |point| {
+                (point + 1).saturating_sub(visible).min(cells - visible)
+            });
+            (offset * step, visible * step)
+        };
+        let (x, width) = axis(output.0, grid.0, cell.0, cursor.map(|pos| pos % grid.0));
+        let (y, height) = axis(output.1, grid.1, cell.1, cursor.map(|pos| pos / grid.0));
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 struct Output {
     connector: u32,
     crtc: u32,
@@ -332,6 +365,8 @@ struct Output {
     buffer: DumbBuffer,
     fb: u32,
     mapping: Option<NonNull<u8>>,
+    view: Viewport,
+    repaint: bool,
 }
 
 impl Output {
@@ -342,12 +377,47 @@ impl Output {
             mode,
             fb: 0,
             mapping: None,
+            view: Viewport::default(),
+            repaint: true,
             buffer: DumbBuffer {
                 width: mode.width.into(),
                 height: mode.height.into(),
                 bpp: 32,
                 ..DumbBuffer::default()
             },
+        }
+    }
+
+    fn write_rows(&self, start: usize, end: usize, stride: usize, pixels: &[u8]) {
+        let Viewport {
+            x,
+            y,
+            width,
+            height,
+        } = self.view;
+        let base = self.mapping.expect("live DRM mapping").as_ptr();
+        let pitch = self.buffer.pitch as usize;
+        for row in start.max(y)..end.min(y + height) {
+            let source = row * stride + x * 4;
+            let line = &pixels[source..source + width * 4];
+            // The viewport is bounded by the canvas and the native scanout.
+            let dest = unsafe { base.add((row - y) * pitch) };
+            unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), dest, line.len()) };
+        }
+    }
+
+    fn clear_margins(&self) {
+        let base = self.mapping.expect("live DRM mapping").as_ptr();
+        let pitch = self.buffer.pitch as usize;
+        let used = self.view.width * 4;
+        let right = self.buffer.width as usize * 4 - used;
+        let bottom = self.view.height * pitch;
+        unsafe {
+            for y in 0..self.view.height {
+                base.add(y * pitch + used).write_bytes(0, right);
+            }
+            base.add(bottom)
+                .write_bytes(0, self.buffer.size as usize - bottom);
         }
     }
 
@@ -419,8 +489,6 @@ impl Output {
 pub struct Drm {
     fd: File,
     outputs: Vec<Output>,
-    width: usize,
-    height: usize,
     active: bool,
     saved: Vec<SavedOutput>,
     touched: Vec<u32>,
@@ -454,23 +522,9 @@ impl Drm {
     fn open_card(fd: File, index: u8) -> io::Result<Self> {
         master(&fd, true)?;
         let plans = probe(&fd)?;
-        let width = plans
-            .iter()
-            .map(|plan| usize::from(plan.2.width))
-            .min()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no supported connected DRM output")
-            })?;
-        let height = plans
-            .iter()
-            .map(|plan| usize::from(plan.2.height))
-            .min()
-            .unwrap();
         let mut display = Self {
             fd,
             outputs: Vec::new(),
-            width,
-            height,
             active: true,
             saved: Vec::new(),
             touched: Vec::new(),
@@ -482,15 +536,23 @@ impl Drm {
         };
         display.saved = snapshot(&display.fd)?;
         display.reconcile(&plans, false)?;
+        if display.outputs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no supported connected DRM output",
+            ));
+        }
         display.connected = connected(&display.fd)?;
         Ok(display)
     }
 
-    pub fn width(&self) -> usize {
-        self.width
-    }
-    pub fn height(&self) -> usize {
-        self.height
+    pub fn size(&self) -> Option<(usize, usize)> {
+        largest_output(self.outputs.iter().map(|output| {
+            (
+                usize::from(output.mode.width),
+                usize::from(output.mode.height),
+            )
+        }))
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
@@ -644,41 +706,41 @@ impl Drm {
         }
     }
 
-    pub fn write_rows(&mut self, start: usize, end: usize, pixels: &[u8]) {
-        let line = self.width * 4;
-        for output in &self.outputs {
-            let map = output.mapping.expect("live DRM mapping");
-            let width = usize::from(output.mode.width);
-            let height = usize::from(output.mode.height);
-            let (w, h) = fit_canvas(self.width, self.height, width, height);
-            let pitch = output.buffer.pitch as usize;
-            let from = (start * h).div_ceil(self.height);
-            let to = (end * h).div_ceil(self.height);
-            for row in from..to {
-                let source = row * self.height / h;
-                let src = &pixels[source * line..(source + 1) * line];
-                // These coordinates fit inside the validated scanout dimensions.
-                let dest = unsafe { map.as_ptr().add(row * pitch) };
-                if w == self.width {
-                    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dest, line) };
-                } else {
-                    for column in 0..w {
-                        let source = column * self.width / w;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                src.as_ptr().add(source * 4),
-                                dest.add(column * 4),
-                                4,
-                            )
-                        };
-                    }
-                }
+    pub fn set_viewports(
+        &mut self,
+        grid: (usize, usize),
+        cell: (usize, usize),
+        cursor: Option<usize>,
+    ) -> bool {
+        let mut changed = false;
+        for output in &mut self.outputs {
+            let size = (
+                usize::from(output.mode.width),
+                usize::from(output.mode.height),
+            );
+            let view = Viewport::new(size, grid, cell, cursor);
+            if output.view != view {
+                output.view = view;
+                output.repaint = true;
             }
+            changed |= output.repaint;
+        }
+        changed
+    }
+
+    pub fn write_rows(&self, start: usize, end: usize, stride: usize, pixels: &[u8]) {
+        for output in self.outputs.iter().filter(|output| !output.repaint) {
+            output.write_rows(start, end, stride, pixels);
         }
     }
 
-    pub fn present(&mut self) -> io::Result<()> {
-        for output in &self.outputs {
+    pub fn present(&mut self, stride: usize, pixels: &[u8]) -> io::Result<()> {
+        for output in &mut self.outputs {
+            if output.repaint {
+                output.clear_margins();
+                output.write_rows(0, pixels.len() / stride, stride, pixels);
+                output.repaint = false;
+            }
             let mut dirty = Dirty {
                 fb: output.fb,
                 flags: 0,
@@ -754,14 +816,8 @@ fn restore(fd: &File, saved: &[SavedOutput], touched: &[u32]) {
     }
 }
 
-fn fit_canvas(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize) {
-    if sw <= dw && sh <= dh {
-        (sw, sh)
-    } else if dw * sh <= dh * sw {
-        (dw, (sh * dw / sw).max(1))
-    } else {
-        ((sw * dh / sh).max(1), dh)
-    }
+fn largest_output(sizes: impl Iterator<Item = (usize, usize)>) -> Option<(usize, usize)> {
+    sizes.max_by_key(|&(width, height)| (width * height, width))
 }
 
 impl Drop for Drm {
@@ -799,9 +855,40 @@ mod tests {
     }
 
     #[test]
-    fn preserves_terminal_grid_when_a_smaller_screen_joins() {
-        assert_eq!(fit_canvas(1920, 1080, 2560, 1440), (1920, 1080));
-        assert_eq!(fit_canvas(1920, 1080, 1024, 768), (1024, 576));
-        assert_eq!(fit_canvas(1920, 1080, 1024, 450), (800, 450));
+    fn mixed_outputs_use_the_largest_grid_and_native_cell_sizes() {
+        let size = largest_output([(1920, 1080), (2560, 1440)].into_iter());
+        assert_eq!(size, Some((2560, 1440)));
+        let grid = (232, 72);
+        let cell = (11, 20);
+        let small = Viewport::new((1920, 1080), grid, cell, None);
+        assert_eq!(
+            small,
+            Viewport {
+                x: 0,
+                y: 0,
+                width: 1914,
+                height: 1080
+            }
+        );
+        let cursor = Some(71 * 232 + 231);
+        let followed = Viewport::new((1920, 1080), grid, cell, cursor);
+        assert_eq!(
+            followed,
+            Viewport {
+                x: 638,
+                y: 360,
+                ..small
+            }
+        );
+        let large = Viewport::new((2560, 1440), grid, cell, cursor);
+        assert_eq!(
+            large,
+            Viewport {
+                x: 0,
+                y: 0,
+                width: 2552,
+                height: 1440
+            }
+        );
     }
 }
