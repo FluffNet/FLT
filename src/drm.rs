@@ -247,17 +247,23 @@ impl Drm {
     pub fn open() -> io::Result<Self> {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no DRM device");
         for index in 0..16 {
-            match Self::open_card(index) {
+            let fd = match File::open(&format!("/dev/dri/card{index}"), RDWR) {
+                Ok(fd) => fd,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            match Self::open_card(fd) {
                 Ok(card) => return Ok(card),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => last = error,
             }
         }
         Err(last)
     }
 
-    fn open_card(index: u8) -> io::Result<Self> {
-        let fd = File::open(&format!("/dev/dri/card{index}"), RDWR)?;
+    fn open_card(fd: File) -> io::Result<Self> {
         master(&fd, true)?;
         let (connector, crtc, mode) = probe(&fd)?;
         let width = u32::from(mode.width);
