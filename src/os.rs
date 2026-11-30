@@ -370,6 +370,16 @@ pub fn disable_dumps() -> Result<()> {
     call(nr::PRCTL, [4, 0, 0, 0, 0, 0], "disable core dumps").map(|_| ())
 }
 
+pub fn name_terminal_process() -> Result<()> {
+    // Fastfetch uses the terminal process name reported by Linux.
+    call(
+        nr::PRCTL,
+        [15, c"FLT".as_ptr() as usize, 0, 0, 0, 0],
+        "set terminal process name",
+    )
+    .map(|_| ())
+}
+
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".text",

@@ -9,6 +9,8 @@ const KDSETMODE: usize = 0x4b3a;
 const KDGETMODE: usize = 0x4b3b;
 const KDSKBMODE: usize = 0x4b45;
 const KDGKBMODE: usize = 0x4b44;
+const KDGKBLED: usize = 0x4b64;
+const KDSKBLED: usize = 0x4b65;
 const VT_GETSTATE: usize = 0x5603;
 const VT_SETMODE: usize = 0x5602;
 const VT_GETMODE: usize = 0x5601;
@@ -131,6 +133,16 @@ impl Vt {
         };
         read_ioctl(&self.device, 0x4b46, &mut entry)?; // KDGKBENT
         Ok(entry.value)
+    }
+
+    pub fn keyboard_led_flags(&self) -> io::Result<u8> {
+        let mut flags = 0;
+        read_ioctl(&self.device, KDGKBLED, &mut flags)?;
+        Ok(flags)
+    }
+
+    pub fn set_keyboard_led_flags(&self, flags: u8) -> io::Result<()> {
+        number_ioctl(&self.device, KDSKBLED, flags.into())
     }
 
     pub fn composition(&self) -> io::Result<Vec<[u32; 3]>> {

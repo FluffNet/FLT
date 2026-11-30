@@ -2,6 +2,10 @@ use crate::linux::{Vt, axis_range};
 use crate::os::{self as io, File, NONBLOCK};
 use alloc::{collections::BTreeSet, format, vec::Vec};
 
+const SCROLL_LOCK: u8 = 1;
+const NUM_LOCK: u8 = 2;
+const CAPS_LOCK: u8 = 4;
+
 #[derive(Debug)]
 pub enum Event {
     Text(Vec<u8>),
@@ -37,7 +41,7 @@ impl Devices {
             size: (width, height),
             keyboard: Keyboard {
                 composition: vt.composition()?,
-                caps: false,
+                locks: vt.keyboard_led_flags()?,
                 accent: None,
                 compose_next: false,
             },
@@ -166,7 +170,7 @@ impl Devices {
 }
 struct Keyboard {
     composition: Vec<[u32; 3]>,
-    caps: bool,
+    locks: u8,
     accent: Option<char>,
     compose_next: bool,
 }
@@ -192,6 +196,25 @@ impl Keyboard {
         let alt = pressed.contains(&56);
         let alt_graph = pressed.contains(&100);
         let base = vt.key_symbol(0, key as u8).ok()?;
+        let lock = match base {
+            0x0207 | 0x020d => CAPS_LOCK, // K_CAPS, K_CAPSON
+            0x0208 | 0x0213 => NUM_LOCK,  // K_NUM, K_BARENUMLOCK
+            0x0209 => SCROLL_LOCK,        // K_HOLD
+            _ => 0,
+        };
+        if lock != 0 {
+            if value == 1 {
+                if base == 0x020d {
+                    self.locks |= lock;
+                } else {
+                    self.locks ^= lock;
+                }
+                if let Err(error) = vt.set_keyboard_led_flags(self.locks) {
+                    io::log(format_args!("flt: update keyboard indicators: {error}"));
+                }
+            }
+            return None;
+        }
         let symbol = symbol_char(base).map(|ch| ch.to_ascii_lowercase());
         if ctrl && shift && !alt && !alt_graph {
             match symbol {
@@ -200,19 +223,10 @@ impl Keyboard {
                 _ => {}
             }
         }
-        if value == 1 {
-            match base {
-                0x0207 => {
-                    self.caps = !self.caps;
-                    return None;
-                }
-                0x020e => {
-                    self.compose_next = true;
-                    self.accent = None;
-                    return None;
-                }
-                _ => {}
-            }
+        if value == 1 && base == 0x020e {
+            self.compose_next = true;
+            self.accent = None;
+            return None;
         }
         if ctrl && alt {
             if (59..=68).contains(&key) {
@@ -230,6 +244,16 @@ impl Keyboard {
                 108 => return Some(Event::Scroll(-1)),
                 _ => {}
             }
+        }
+        let mut text = Vec::new();
+        if alt {
+            text.push(0x1b);
+        }
+        if base >> 8 == 3 {
+            // KT_PAD
+            let numeric = self.locks & NUM_LOCK != 0;
+            text.extend_from_slice(keypad(base as u8, numeric, application_cursor)?);
+            return Some(Event::Text(text));
         }
         let literal: &[u8] = match key {
             1 => b"\x1b",
@@ -265,13 +289,9 @@ impl Keyboard {
             88 => b"\x1b[24~",
             _ => b"",
         };
-        let mut text = Vec::new();
-        if alt {
-            text.push(0x1b);
-        }
         if literal.is_empty() {
             let letters = base >> 8 == 11;
-            let table = u8::from(shift ^ (self.caps && letters))
+            let table = u8::from(shift ^ (self.locks & CAPS_LOCK != 0 && letters))
                 | (u8::from(alt_graph) << 1)
                 | (u8::from(ctrl) << 2);
             let symbol = vt.key_symbol(table, key as u8).ok()?;
@@ -308,6 +328,57 @@ impl Keyboard {
     }
 }
 
+fn keypad(value: u8, numeric: bool, application_cursor: bool) -> Option<&'static [u8]> {
+    const CHARACTERS: &[u8] = b"0123456789+-*/\r,.";
+    if !numeric {
+        match value {
+            0 => return Some(b"\x1b[2~"),
+            1 => return Some(b"\x1b[F"),
+            2 => {
+                return Some(if application_cursor {
+                    b"\x1bOB"
+                } else {
+                    b"\x1b[B"
+                });
+            }
+            3 => return Some(b"\x1b[6~"),
+            4 => {
+                return Some(if application_cursor {
+                    b"\x1bOD"
+                } else {
+                    b"\x1b[D"
+                });
+            }
+            5 => return Some(b"\x1b[G"),
+            6 => {
+                return Some(if application_cursor {
+                    b"\x1bOC"
+                } else {
+                    b"\x1b[C"
+                });
+            }
+            7 => return Some(b"\x1b[H"),
+            8 => {
+                return Some(if application_cursor {
+                    b"\x1bOA"
+                } else {
+                    b"\x1b[A"
+                });
+            }
+            9 => return Some(b"\x1b[5~"),
+            15 | 16 => return Some(b"\x1b[3~"),
+            _ => {}
+        }
+    }
+    match value {
+        17 => Some("±".as_bytes()),
+        18 => Some(b"("),
+        19 => Some(b")"),
+        20 => Some(b"#"),
+        _ => CHARACTERS.get(value as usize).map(core::slice::from_ref),
+    }
+}
+
 fn symbol_char(symbol: u16) -> Option<char> {
     match symbol >> 8 {
         0 | 8 | 11 => char::from_u32(u32::from(symbol & 255)),
@@ -339,5 +410,21 @@ mod tests {
         assert_eq!(symbol_char(0xf0a2), Some('¢'));
         assert_eq!(symbol_char(0x0200), None);
         assert_eq!(compose(&[[39, 101, 233]], '\'', 'e'), Some('é'));
+    }
+
+    #[test]
+    fn keypad_respects_num_lock_and_cursor_mode() {
+        for (key, digit) in b"0123456789".iter().enumerate() {
+            assert_eq!(
+                keypad(key as u8, true, false),
+                Some(core::slice::from_ref(digit))
+            );
+        }
+        assert_eq!(keypad(8, false, false), Some(b"\x1b[A".as_slice()));
+        assert_eq!(keypad(8, false, true), Some(b"\x1bOA".as_slice()));
+        assert_eq!(keypad(0, false, false), Some(b"\x1b[2~".as_slice()));
+        assert_eq!(keypad(16, false, false), Some(b"\x1b[3~".as_slice()));
+        assert_eq!(keypad(14, false, false), Some(b"\r".as_slice()));
+        assert_eq!(keypad(16, true, false), Some(b".".as_slice()));
     }
 }
