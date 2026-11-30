@@ -8,7 +8,7 @@ The release executable uses Rust's `core` and `alloc` and calls the Linux kernel
 
 ## Optional Unicode fallback font
 
-FLT checks the kernel console font first. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
+FLT uses the kernel console font when available. If the kernel cannot export a font, FLT uses its embedded public-domain bitmap for ASCII, box drawing, and block graphics. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
 
 ## Local clipboard
 

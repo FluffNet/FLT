@@ -6,6 +6,8 @@ extern crate alloc;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod bitmap;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
+mod builtin_font;
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod console;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod drm;

@@ -62,7 +62,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
 
     protect_process(on_signal)?;
     let vt = Vt::open(number)?;
-    let font = vt.font()?;
+    let font = vt.font();
     // A manually started spare VT may become active just after service startup.
     for _ in 0..75 {
         if vt.is_active()? || STOP.load(Relaxed) {

@@ -147,7 +147,34 @@ impl Vt {
         Ok(table.entries[..(table.count as usize).min(256)].to_vec())
     }
 
-    pub fn font(&self) -> io::Result<Font> {
+    pub fn font(&self) -> Font {
+        let mut font = match self.kernel_font() {
+            Ok(font) => font,
+            Err(error) => {
+                io::log(format_args!(
+                    "flt: kernel font unavailable ({error}), using built-in bitmap"
+                ));
+                Font::builtin()
+            }
+        };
+        font.fallback = match Bitmap::load("/etc/flt/unifont.hex") {
+            Ok(fallback) => {
+                io::log(format_args!(
+                    "flt: loaded {} fallback glyphs",
+                    fallback.len()
+                ));
+                Some(fallback)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                io::log(format_args!("flt: skipping fallback font: {error}"));
+                None
+            }
+        };
+        font
+    }
+
+    fn kernel_font(&self) -> io::Result<Font> {
         #[repr(C)]
         struct FontOp {
             op: u32,
@@ -204,20 +231,7 @@ impl Vt {
             height: op.height as usize,
             bytes,
             glyphs,
-            fallback: match Bitmap::load("/etc/flt/unifont.hex") {
-                Ok(fallback) => {
-                    io::log(format_args!(
-                        "flt: loaded {} fallback glyphs",
-                        fallback.len()
-                    ));
-                    Some(fallback)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    io::log(format_args!("flt: skipping fallback font: {error}"));
-                    None
-                }
-            },
+            fallback: None,
         })
     }
 }
@@ -238,6 +252,30 @@ pub struct Font {
 }
 
 impl Font {
+    fn builtin() -> Self {
+        let mut bytes = Vec::new();
+        let mut glyphs = BTreeMap::new();
+        for &(start, range) in crate::builtin_font::RANGES {
+            for (offset, glyph) in range.iter().enumerate() {
+                let ch =
+                    char::from_u32(start + offset as u32).expect("valid built-in font code point");
+                glyphs.insert(ch, bytes.len() / 32);
+                for row in glyph {
+                    // Match the console's MSB-first rows and double the height.
+                    bytes.extend([row.reverse_bits(); 2]);
+                }
+                bytes.extend([0; 16]);
+            }
+        }
+        Self {
+            width: 8,
+            height: 16,
+            bytes,
+            glyphs,
+            fallback: None,
+        }
+    }
+
     fn bit(&self, glyph: usize, x: usize, y: usize) -> bool {
         let pitch = self.width.div_ceil(8);
         self.bytes[(glyph * 32 + y) * pitch + x / 8] & (0x80 >> (x % 8)) != 0
@@ -650,6 +688,18 @@ pub fn axis_range(file: &File, code: u16) -> Option<(i32, i32)> {
 mod tests {
     use super::{CLIPBOARD_LIMIT, Clipboard};
     use crate::os::ErrorKind;
+
+    #[test]
+    fn built_in_font_covers_login_text_and_console_graphics() {
+        let font = super::Font::builtin();
+        assert_eq!((font.width, font.height), (8, 16));
+        for ch in ['A', '?', '┌', '─', '█'] {
+            let glyph = font.glyphs[&ch];
+            assert!((0..16).any(|y| (0..8).any(|x| font.bit(glyph, x, y))));
+        }
+        let space = font.glyphs[&' '];
+        assert!((0..16).all(|y| (0..8).all(|x| !font.bit(space, x, y))));
+    }
 
     #[test]
     fn rejects_empty_or_over_limit_clipboards_before_allocation() {
