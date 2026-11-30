@@ -170,8 +170,6 @@ impl Vt {
                 Font::builtin()
             }
         };
-        font.width = console_font::WIDTH;
-        font.height = console_font::HEIGHT;
         font.fallback = match Bitmap::load("/etc/flt/unifont.hex") {
             Ok(fallback) => {
                 io::log(format_args!(
@@ -186,7 +184,6 @@ impl Vt {
                 None
             }
         };
-        io::log(format_args!("flt: Hack {}x{}", font.width, font.height));
         font
     }
 
@@ -250,6 +247,7 @@ impl Vt {
             bytes,
             glyphs,
             fallback: None,
+            console_glyphs: console_font::Glyphs::new(),
         })
     }
 }
@@ -269,6 +267,7 @@ pub struct Font {
     bytes: Vec<u8>,
     glyphs: BTreeMap<char, usize>,
     fallback: Option<Bitmap>,
+    console_glyphs: console_font::Glyphs,
 }
 
 impl Font {
@@ -295,7 +294,13 @@ impl Font {
             bytes,
             glyphs,
             fallback: None,
+            console_glyphs: console_font::Glyphs::new(),
         }
+    }
+
+    pub fn set_zoom(&mut self, zoom: usize) {
+        self.console_glyphs.set_zoom(zoom);
+        (self.width, self.height) = console_font::ZOOM_SIZES[zoom];
     }
 
     fn bit(&self, glyph: usize, x: usize, y: usize) -> bool {
@@ -371,6 +376,10 @@ pub struct Display {
     pub height: usize,
 }
 
+pub fn supported_display_size(width: usize, height: usize) -> bool {
+    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 8192 * 4320
+}
+
 impl Display {
     pub fn open(active: bool) -> io::Result<Self> {
         if active {
@@ -440,17 +449,14 @@ impl Display {
             || fields
                 .iter()
                 .any(|f| f.length != 8 || f.offset > 24 || f.msb_right != 0)
-            || width == 0
-            || width > 4096
-            || height == 0
-            || height > 2160
+            || !supported_display_size(width, height)
             || (x + width) * 4 > pitch
             || ((y + height - 1) as u64 * pitch as u64 + ((x + width) * 4) as u64)
                 > fix.smem_len.into()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "FLT requires a packed 32-bit true-color framebuffer up to 4096x2160",
+                "FLT requires a packed 32-bit true-color framebuffer up to 8192x4320",
             ));
         }
         let shifts = [var.red.offset, var.green.offset, var.blue.offset];
@@ -495,13 +501,6 @@ impl Display {
             bottom.fill(0);
         }
         self.painted_rows.resize_with(terminal.rows, Vec::new);
-        let source_columns: [usize; console_font::MAX_SIZE.0] = core::array::from_fn(|x| {
-            (x * console_font::WIDTH + console_font::WIDTH / 2) / font.width
-        });
-        let source_rows: [usize; console_font::MAX_SIZE.1] = core::array::from_fn(|y| {
-            (y * console_font::HEIGHT + console_font::HEIGHT / 2) / font.height
-                * console_font::WIDTH
-        });
         let cursor = terminal.cursor_position();
         let selection = terminal.selection_range();
         let mut updated = false;
@@ -570,7 +569,7 @@ impl Display {
                 let gray = if wide {
                     None
                 } else {
-                    console_font::glyph(base, bold)
+                    font.console_glyphs.glyph(base, bold)
                 };
                 let primary = font.glyphs.get(&base).copied();
                 let glyph = if gray.is_none() && primary.is_none() {
@@ -585,7 +584,7 @@ impl Display {
                     if mark == '\0' {
                         None
                     } else {
-                        console_font::glyph(mark, bold)
+                        font.console_glyphs.glyph(mark, bold)
                     }
                 });
                 let overlays = marks.map(|mark| {
@@ -614,7 +613,7 @@ impl Display {
                                 span != 0 && font.bit(primary, column, dy)
                             }
                         };
-                        let index = source_rows[dy] + source_columns[dx];
+                        let index = dy * font.width + dx;
                         let mut coverage = if let Some(gray) = gray {
                             gray[index]
                         } else if bit(offset_x) || bold && offset_x > 0 && bit(offset_x - 1) {

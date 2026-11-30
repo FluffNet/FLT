@@ -1,4 +1,5 @@
 // DRM/KMS console mirroring on one graphics card. Layouts match the Linux drm_mode.h UAPI.
+use crate::linux::supported_display_size;
 use crate::os::{self as io, File, RDWR, Uevents};
 use alloc::{format, vec, vec::Vec};
 use core::ptr::NonNull;
@@ -241,7 +242,7 @@ fn probe(fd: &File) -> io::Result<Vec<(u32, u32, Mode)>> {
             continue;
         }
         modes.truncate(connector.mode_count as usize);
-        modes.retain(|mode| (1..=4096).contains(&mode.width) && (1..=2160).contains(&mode.height));
+        modes.retain(|mode| supported_display_size(mode.width.into(), mode.height.into()));
         if modes.is_empty() {
             continue;
         }
@@ -288,8 +289,7 @@ fn probe(fd: &File) -> io::Result<Vec<(u32, u32, Mode)>> {
         let previous = current_crtc(fd, crtc)?;
         let active = previous.mode_valid != 0
             && crtc == plan.assigned
-            && (1..=4096).contains(&previous.mode.width)
-            && (1..=2160).contains(&previous.mode.height);
+            && supported_display_size(previous.mode.width.into(), previous.mode.height.into());
         let mode = if active {
             previous.mode
         } else {
@@ -357,7 +357,7 @@ impl Output {
         let height = self.buffer.height;
         if self.buffer.pitch < width * 4
             || self.buffer.size < u64::from(self.buffer.pitch) * u64::from(height)
-            || self.buffer.size > 64 * 1024 * 1024
+            || self.buffer.size > 144 * 1024 * 1024
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

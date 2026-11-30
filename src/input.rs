@@ -340,6 +340,7 @@ impl Keyboard {
         }
         let literal: &[u8] = match key {
             1 => b"\x1b",
+            14 if ctrl && !shift && !alt && !alt_graph => b"\x17", // Ctrl+W, word erase
             14 => b"\x7f",
             15 if shift => b"\x1b[Z",
             15 => b"\t",

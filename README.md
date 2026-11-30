@@ -6,7 +6,9 @@ FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux vir
 
 The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
-Use Ctrl+Plus or Ctrl+Minus to change text size during a local session, and Ctrl+0 to restore the default. The keypad shortcuts work too, with Num Lock on for keypad 0. FLT updates the terminal grid and notifies the running application when the size changes.
+Use Ctrl+Plus or Ctrl+Minus to change text size during a local session, and Ctrl+0 to restore the default. The keypad shortcuts work too, with Num Lock on for keypad 0. FLT uses Hack glyphs rendered at each size, up to 44×80 cells for high-resolution displays. It updates the terminal grid and notifies the running application when the size changes.
+
+Use Ctrl+Backspace to delete the previous word in the shell, like Ctrl+W.
 
 The mouse pointer appears when FLT detects a pointer device or when you move it. It hides as soon as you type or unplug the active mouse, and after two seconds without movement.
 

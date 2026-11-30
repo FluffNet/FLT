@@ -1,4 +1,4 @@
-use crate::console_font::{DEFAULT_ZOOM, ZOOM_SIZES};
+use crate::console_font::{DEFAULT_ZOOM, ZOOM_SIZES, zoom_range};
 use crate::input::{Devices, Event};
 use crate::linux::{
     CLIPBOARD_LIMIT, Clipboard, Display, Vt, login_pty, protect_process, resize_pty,
@@ -69,7 +69,6 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
     io::name_terminal_process()?;
     let vt = Vt::open(number)?;
     let mut font = vt.font();
-    let mut zoom = DEFAULT_ZOOM;
     // A manually started spare VT may become active just after service startup.
     for _ in 0..75 {
         if vt.is_active()? || STOP.load(Relaxed) {
@@ -78,14 +77,19 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
         io::sleep_ms(10);
     }
     let mut display = Display::open(vt.is_active()?)?;
-    let cols = display.width / font.width;
-    let rows = display.height / font.height;
-    if cols == 0 || rows == 0 || cols > 512 || rows > 270 {
-        return Err(io::Error::new(
+    let zoom_range = zoom_range(display.width, display.height).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported framebuffer/font dimensions",
-        ));
-    }
+        )
+    })?;
+    let (min_zoom, max_zoom) = (*zoom_range.start(), *zoom_range.end());
+    let default_zoom = DEFAULT_ZOOM.clamp(min_zoom, max_zoom);
+    let mut zoom = default_zoom;
+    font.set_zoom(zoom);
+    io::log(format_args!("flt: Hack {}x{}", font.width, font.height));
+    let cols = display.width / font.width;
+    let rows = display.height / font.height;
     let mut devices = Devices::open(display.width, display.height, &vt)?;
     let mut terminal = Terminal::new(cols, rows);
     vt.enter()?;
@@ -188,9 +192,9 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                     Event::Zoom(step) => {
                         requested_zoom = requested_zoom
                             .saturating_add_signed(step.into())
-                            .min(ZOOM_SIZES.len() - 1);
+                            .clamp(min_zoom, max_zoom);
                     }
-                    Event::ResetZoom => requested_zoom = DEFAULT_ZOOM,
+                    Event::ResetZoom => requested_zoom = default_zoom,
                     Event::Select(true) => {
                         dragging = pointer.is_some();
                         terminal.selection = pointer.map(|cell| (cell, cell));
@@ -210,17 +214,15 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             let (width, height) = ZOOM_SIZES[requested_zoom];
             let cols = display.width / width;
             let rows = display.height / height;
-            if (1..=512).contains(&cols) && (1..=270).contains(&rows) {
-                match resize_pty(&pty, cols, rows, display.width, display.height) {
-                    Ok(()) => {
-                        terminal.resize(cols, rows);
-                        (font.width, font.height) = (width, height);
-                        zoom = requested_zoom;
-                        dragging = false;
-                        redraw = true;
-                    }
-                    Err(error) => io::log(format_args!("flt: resize terminal: {error}")),
+            match resize_pty(&pty, cols, rows, display.width, display.height) {
+                Ok(()) => {
+                    terminal.resize(cols, rows);
+                    font.set_zoom(requested_zoom);
+                    zoom = requested_zoom;
+                    dragging = false;
+                    redraw = true;
                 }
+                Err(error) => io::log(format_args!("flt: resize terminal: {error}")),
             }
         }
         if let Some(number) = switch {
