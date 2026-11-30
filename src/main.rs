@@ -1,41 +1,29 @@
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+
+extern crate alloc;
+
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
+mod console;
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
+mod drm;
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod input;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod linux;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "none", all(test, target_os = "linux")))]
+mod os;
+#[cfg(all(not(test), target_os = "none"))]
+mod runtime;
 mod terminal;
 
 #[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    not(test),
+    not(all(
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
 ))]
-mod console;
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn main() -> std::process::ExitCode {
-    match console::run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("flt: {error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-fn main() {
-    eprintln!("flt requires Linux on x86_64 or aarch64");
-    std::process::exit(1);
-}
+compile_error!(
+    "Build FLT with --target x86_64-unknown-none or aarch64-unknown-none for the Linux virtual console"
+);

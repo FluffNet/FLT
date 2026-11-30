@@ -1,8 +1,6 @@
-use crate::linux::{NONBLOCK, axis_range};
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use crate::linux::{Vt, axis_range};
+use crate::os::{self as io, File, NONBLOCK};
+use alloc::{collections::BTreeSet, format, vec::Vec};
 
 #[derive(Debug)]
 pub enum Event {
@@ -19,31 +17,29 @@ pub struct Devices {
     devices: Vec<Device>,
     pub pointer: Option<(usize, usize)>,
     size: (usize, usize),
+    keyboard: Keyboard,
 }
 struct Device {
     file: File,
-    pressed: HashSet<u16>,
+    pressed: BTreeSet<u16>,
     x: Option<(i32, i32)>,
     y: Option<(i32, i32)>,
 }
 
 impl Devices {
-    pub fn open(width: usize, height: usize) -> io::Result<Self> {
+    pub fn open(width: usize, height: usize, vt: &Vt) -> io::Result<Self> {
         let mut devices = Vec::new();
-        for entry in fs::read_dir("/dev/input")? {
-            let entry = entry?;
-            if !entry.file_name().to_string_lossy().starts_with("event") {
-                continue;
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(NONBLOCK)
-                .open(entry.path())?;
+        for index in 0..256 {
+            let file = match File::open(&format!("/dev/input/event{index}"), NONBLOCK) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let x = axis_range(&file, 0);
             let y = axis_range(&file, 1);
             devices.push(Device {
                 file,
-                pressed: HashSet::new(),
+                pressed: BTreeSet::new(),
                 x,
                 y,
             });
@@ -58,6 +54,12 @@ impl Devices {
             devices,
             pointer: None,
             size: (width, height),
+            keyboard: Keyboard {
+                composition: vt.composition()?,
+                caps: false,
+                accent: None,
+                compose_next: false,
+            },
         })
     }
 
@@ -65,6 +67,7 @@ impl Devices {
         &mut self,
         active: bool,
         application_cursor: bool,
+        vt: &Vt,
         mut handle: impl FnMut(Event, Option<(usize, usize)>),
     ) {
         // Linux aarch64 and x86_64 use the same 24-byte input_event layout.
@@ -88,7 +91,13 @@ impl Devices {
                     let result = match (kind, code) {
                         (1, 272) => Some(Event::Select(value != 0)),
                         (1, 274) if value == 1 => Some(Event::Paste),
-                        (1, 0..=255) => device.key(code, value, application_cursor),
+                        (1, 0..=255) => self.keyboard.key(
+                            vt,
+                            &mut device.pressed,
+                            code,
+                            value,
+                            application_cursor,
+                        ),
                         (2, 8) => Some(Event::Scroll(value.clamp(-16, 16) as isize * 3)),
                         (2 | 3, 0 | 1) => {
                             let axis = code as usize;
@@ -125,22 +134,53 @@ impl Devices {
         }
     }
 }
-impl Device {
-    fn key(&mut self, key: u16, value: i32, application_cursor: bool) -> Option<Event> {
+struct Keyboard {
+    composition: Vec<[u32; 3]>,
+    caps: bool,
+    accent: Option<char>,
+    compose_next: bool,
+}
+
+impl Keyboard {
+    fn key(
+        &mut self,
+        vt: &Vt,
+        pressed: &mut BTreeSet<u16>,
+        key: u16,
+        value: i32,
+        application_cursor: bool,
+    ) -> Option<Event> {
         if value == 0 {
-            self.pressed.remove(&key);
+            pressed.remove(&key);
             return None;
         }
         if value == 1 {
-            self.pressed.insert(key);
+            pressed.insert(key);
         }
-        let ctrl = self.pressed.contains(&29) || self.pressed.contains(&97);
-        let shift = self.pressed.contains(&42) || self.pressed.contains(&54);
-        let alt = self.pressed.contains(&56) || self.pressed.contains(&100);
-        if ctrl && shift && !alt {
-            match key {
-                46 => return (value == 1).then_some(Event::Copy),
-                47 => return (value == 1).then_some(Event::Paste),
+        let ctrl = pressed.contains(&29) || pressed.contains(&97);
+        let shift = pressed.contains(&42) || pressed.contains(&54);
+        let alt = pressed.contains(&56);
+        let alt_graph = pressed.contains(&100);
+        let base = vt.key_symbol(0, key as u8).ok()?;
+        let symbol = symbol_char(base).map(|ch| ch.to_ascii_lowercase());
+        if ctrl && shift && !alt && !alt_graph {
+            match symbol {
+                Some('c') => return (value == 1).then_some(Event::Copy),
+                Some('v') => return (value == 1).then_some(Event::Paste),
+                _ => {}
+            }
+        }
+        if value == 1 {
+            match base {
+                0x0207 => {
+                    self.caps = !self.caps;
+                    return None;
+                }
+                0x020e => {
+                    self.compose_next = true;
+                    self.accent = None;
+                    return None;
+                }
                 _ => {}
             }
         }
@@ -200,14 +240,37 @@ impl Device {
             text.push(0x1b);
         }
         if literal.is_empty() {
-            let (normal, shifted) = us_key(key)?;
-            text.push(if ctrl {
-                normal.to_ascii_uppercase() & 0x1f
-            } else if shift {
-                shifted
+            let letters = base >> 8 == 11;
+            let table = u8::from(shift ^ (self.caps && letters))
+                | (u8::from(alt_graph) << 1)
+                | (u8::from(ctrl) << 2);
+            let symbol = vt.key_symbol(table, key as u8).ok()?;
+            if symbol >> 8 == 4 || symbol >> 8 == 13 {
+                self.accent = if symbol >> 8 == 4 {
+                    ['`', '\'', '^', '~', '"', ',']
+                        .get((symbol & 255) as usize)
+                        .copied()
+                } else {
+                    char::from_u32(u32::from(symbol & 255))
+                };
+                return None;
+            }
+            let ch = symbol_char(symbol)?;
+            if self.compose_next {
+                self.compose_next = false;
+                self.accent = Some(ch);
+                return None;
+            }
+            if let Some(accent) = self.accent.take() {
+                if let Some(composed) = compose(&self.composition, accent, ch) {
+                    push_char(&mut text, composed);
+                } else {
+                    push_char(&mut text, accent);
+                    push_char(&mut text, ch);
+                }
             } else {
-                normal
-            });
+                push_char(&mut text, ch);
+            }
         } else {
             text.extend_from_slice(literal);
         }
@@ -215,16 +278,36 @@ impl Device {
     }
 }
 
-fn us_key(key: u16) -> Option<(u8, u8)> {
-    let (normal, shifted, base): (&[u8], &[u8], u16) = match key {
-        2..=13 => (b"1234567890-=", b"!@#$%^&*()_+", 2),
-        16..=27 => (b"qwertyuiop[]", b"QWERTYUIOP{}", 16),
-        30..=41 => (b"asdfghjkl;'`", b"ASDFGHJKL:\"~", 30),
-        43 => (b"\\", b"|", 43),
-        44..=53 => (b"zxcvbnm,./", b"ZXCVBNM<>?", 44),
-        57 => (b" ", b" ", 57),
-        _ => return None,
-    };
-    let index = usize::from(key - base);
-    Some((normal[index], shifted[index]))
+fn symbol_char(symbol: u16) -> Option<char> {
+    match symbol >> 8 {
+        0 | 8 | 11 => char::from_u32(u32::from(symbol & 255)),
+        16..=255 => char::from_u32(u32::from(symbol ^ 0xf000)),
+        _ => None,
+    }
+}
+
+fn compose(table: &[[u32; 3]], accent: char, base: char) -> Option<char> {
+    if base == ' ' || accent == base {
+        return Some(accent);
+    }
+    table
+        .iter()
+        .find(|entry| entry[0] == accent as u32 && entry[1] == base as u32)
+        .and_then(|entry| char::from_u32(entry[2]))
+}
+
+fn push_char(text: &mut Vec<u8>, ch: char) {
+    text.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decodes_linux_keysyms_and_composes() {
+        assert_eq!(symbol_char(0x0b71), Some('q'));
+        assert_eq!(symbol_char(0xf0a2), Some('¢'));
+        assert_eq!(symbol_char(0x0200), None);
+        assert_eq!(compose(&[[39, 101, 233]], '\'', 'e'), Some('é'));
+    }
 }

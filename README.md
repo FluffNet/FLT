@@ -2,7 +2,9 @@
 
 Based on [KMSCON](https://github.com/kmscon/kmscon). FLT is an independent Rust implementation of a local Linux virtual console for Fluff Linux and Fluff Linux Server.
 
-FLT 0.1 is a prototype. It renders to a 32-bit Linux framebuffer, reads input through evdev, and starts the system login in a PTY. It uses the kernel console font and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection and scrollback. It runs on a Linux VT without a display server. This version uses the Rust standard library and Linux system interfaces with no third-party Cargo dependencies.
+FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses the kernel console font and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
+
+The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
 ## Local clipboard
 
@@ -14,7 +16,15 @@ FLT 0.1 is a prototype. It renders to a 32-bit Linux framebuffer, reads input th
 
 ## Try it on a spare virtual console
 
-Build with a Rust 2024-compatible toolchain on Linux using `cargo build --release --offline`. Run `cargo test --offline` for the terminal and paste tests.
+Install the official freestanding Rust build target for the CPU you're targeting, then build.
+
+```sh
+rustup target add aarch64-unknown-none x86_64-unknown-none
+cargo build --release --offline --target aarch64-unknown-none
+cargo build --release --offline --target x86_64-unknown-none
+```
+
+Both targets produce Linux ELF executables that use the Linux syscall ABI. On Linux, `readelf -dW` should report no dynamic section and `nm -u` should report no undefined symbols. Run `cargo test --offline` on a native Linux x86_64 or aarch64 machine for the ABI and behavior tests.
 
 For a temporary VM test, copy the binary to a root-owned directory before executing it as root, then run it with `--vt 8` on an unused console and switch there with `chvt 8`. Keep an SSH connection or a separate working console available. Ctrl+Alt+F1 switches back to tty1 when supported by the keyboard. Ending the login exits the standalone process. No system defaults are changed by this test.
 
@@ -22,4 +32,4 @@ The optional systemd template expects the binary at `/usr/bin/flt`. It starts a 
 
 ## Current limits
 
-The prototype uses fbdev compatibility, a fixed US keyboard layout, and the glyphs available in the kernel console font. It currently lacks native DRM modesetting, input device hotplug, multi-monitor support, and complete Unicode and terminal escape-sequence coverage. These are required before treating FLT as a general replacement for KMSCON.
+The current DRM backend drives one connected display using software rendering. FLT still needs multi-monitor and device hotplug support, broader Unicode rendering and terminal protocol coverage, and hardware tests across both architectures. Keep it on a spare VT until those have been validated.

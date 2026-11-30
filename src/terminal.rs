@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use alloc::{collections::VecDeque, format, vec, vec::Vec};
 
 const HISTORY: usize = 4096;
 pub const PALETTE: [u32; 16] = [
@@ -173,7 +173,7 @@ impl Terminal {
     fn blank(&self) -> Cell {
         let mut cell = self.style;
         if self.inverse {
-            std::mem::swap(&mut cell.fg, &mut cell.bg);
+            core::mem::swap(&mut cell.fg, &mut cell.bg);
         }
         cell
     }
@@ -243,7 +243,7 @@ impl Terminal {
                     self.utf8[self.utf8_len] = byte;
                     self.utf8_len += 1;
                     if self.utf8_len == self.utf8_expected {
-                        let ch = std::str::from_utf8(&self.utf8[..self.utf8_len])
+                        let ch = core::str::from_utf8(&self.utf8[..self.utf8_len])
                             .ok()
                             .and_then(|text| text.chars().next())
                             .unwrap_or('\u{fffd}');
@@ -255,7 +255,7 @@ impl Terminal {
                 self.utf8_len = 0;
                 self.print('\u{fffd}');
             }
-            let mode = std::mem::replace(&mut self.parser, Parser::Text);
+            let mode = core::mem::replace(&mut self.parser, Parser::Text);
             if matches!(byte, 0x18 | 0x1a) {
                 continue;
             }
@@ -363,7 +363,7 @@ impl Terminal {
         let args: Vec<usize> = params
             .split(|byte| matches!(byte, b';' | b':'))
             .map(|arg| {
-                std::str::from_utf8(arg)
+                core::str::from_utf8(arg)
                     .ok()
                     .and_then(|s| s.parse::<u16>().ok())
                     .unwrap_or(0) as usize
@@ -380,7 +380,7 @@ impl Terminal {
                         7 => self.autowrap = enable,
                         25 => self.cursor = enable,
                         47 | 1047 | 1049 if enable && self.primary.is_none() => {
-                            self.primary = Some(std::mem::replace(
+                            self.primary = Some(core::mem::replace(
                                 &mut self.screen,
                                 Screen::new(self.cols, self.rows),
                             ));

@@ -6,3 +6,9 @@ description = "Fluff Linux Terminal, a native Linux virtual console"
 publish = false
 
 [dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

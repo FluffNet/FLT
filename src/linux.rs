@@ -1,84 +1,39 @@
+use crate::os::{self as io, Child, File, NOCTTY, NONBLOCK, RDWR};
 use crate::terminal::Terminal;
-use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_ulong, c_void};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::ptr::NonNull;
+use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use core::ptr::NonNull;
 
-pub const NONBLOCK: i32 = 0o4000;
-const NOCTTY: i32 = 0o400;
-const KDFONTOP: c_ulong = 0x4b72;
-const KDSETMODE: c_ulong = 0x4b3a;
-const KDGETMODE: c_ulong = 0x4b3b;
-const KDSKBMODE: c_ulong = 0x4b45;
-const KDGKBMODE: c_ulong = 0x4b44;
-const VT_GETSTATE: c_ulong = 0x5603;
-const VT_SETMODE: c_ulong = 0x5602;
-const VT_GETMODE: c_ulong = 0x5601;
-const VT_RELDISP: c_ulong = 0x5605;
-const VT_ACTIVATE: c_ulong = 0x5606;
-const TIOCSCTTY: c_ulong = 0x540e;
-const TIOCSWINSZ: c_ulong = 0x5414;
+const KDFONTOP: usize = 0x4b72;
+const KDSETMODE: usize = 0x4b3a;
+const KDGETMODE: usize = 0x4b3b;
+const KDSKBMODE: usize = 0x4b45;
+const KDGKBMODE: usize = 0x4b44;
+const VT_GETSTATE: usize = 0x5603;
+const VT_SETMODE: usize = 0x5602;
+const VT_GETMODE: usize = 0x5601;
+const VT_RELDISP: usize = 0x5605;
+const VT_ACTIVATE: usize = 0x5606;
+const TIOCSWINSZ: usize = 0x5414;
 
-unsafe extern "C" {
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-    fn setsid() -> c_int;
-    fn posix_openpt(flags: c_int) -> c_int;
-    fn grantpt(fd: c_int) -> c_int;
-    fn unlockpt(fd: c_int) -> c_int;
-    fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
-    fn mmap(
-        addr: *mut c_void,
-        len: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    fn mlock(addr: *const c_void, len: usize) -> c_int;
-    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-    fn prctl(option: c_int, ...) -> c_int;
-    fn signal(number: c_int, handler: extern "C" fn(c_int)) -> usize;
-    fn geteuid() -> u32;
-}
-
-fn check(value: c_int) -> io::Result<()> {
-    if value < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn read_ioctl<T>(file: &File, request: c_ulong, value: &mut T) -> io::Result<()> {
+fn read_ioctl<T>(file: &File, request: usize, value: &mut T) -> io::Result<()> {
     // Each caller supplies the structure corresponding to the Linux ioctl number.
-    check(unsafe { ioctl(file.as_raw_fd(), request, value as *mut T) })
+    unsafe { file.ioctl(request, value as *mut T as usize) }
 }
 
-fn number_ioctl(file: &File, request: c_ulong, value: c_ulong) -> io::Result<()> {
-    check(unsafe { ioctl(file.as_raw_fd(), request, value) })
+fn number_ioctl(file: &File, request: usize, value: usize) -> io::Result<()> {
+    unsafe { file.ioctl(request, value) }
 }
 
-pub fn protect_process(handler: extern "C" fn(c_int)) -> io::Result<()> {
-    // Root is required for the VT, framebuffer and raw input devices.
-    if unsafe { geteuid() } != 0 {
+pub fn protect_process(handler: extern "C" fn(i32)) -> io::Result<()> {
+    if io::uid() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "FLT requires root",
         ));
     }
-    // PR_SET_DUMPABLE=0. The login command has its own process and address space.
-    check(unsafe { prctl(4, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) })?;
+    io::disable_dumps()?;
     for sig in [1, 2, 10, 12, 15] {
-        if unsafe { signal(sig, handler) } == usize::MAX {
-            return Err(io::Error::last_os_error());
-        }
+        io::install_signal(sig, handler)?;
     }
     Ok(())
 }
@@ -105,20 +60,16 @@ pub struct Vt {
     control: File,
     device: File,
     number: u16,
-    old_mode: u64,
+    old_mode: usize,
     old_vt: VtMode,
-    old_keyboard: u64,
+    old_keyboard: usize,
 }
 impl Vt {
     pub fn open(number: u16) -> io::Result<Self> {
-        let control = File::open("/dev/tty0")?;
-        let device = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(NOCTTY)
-            .open(format!("/dev/tty{number}"))?;
-        let mut old_mode: c_int = 0;
-        let mut old_keyboard: c_int = 0;
+        let control = File::open("/dev/tty0", NOCTTY)?;
+        let device = File::open(&format!("/dev/tty{number}"), RDWR | NOCTTY)?;
+        let mut old_mode: i32 = 0;
+        let mut old_keyboard: i32 = 0;
         read_ioctl(&device, KDGETMODE, &mut old_mode)?;
         read_ioctl(&device, KDGKBMODE, &mut old_keyboard)?;
         let mut old_vt = VtMode::default();
@@ -133,8 +84,8 @@ impl Vt {
             control,
             device,
             number,
-            old_mode: old_mode as u64,
-            old_keyboard: old_keyboard as u64,
+            old_mode: old_mode as usize,
+            old_keyboard: old_keyboard as usize,
             old_vt,
         })
     }
@@ -163,6 +114,36 @@ impl Vt {
 
     pub fn switch(&self, number: u16) -> io::Result<()> {
         number_ioctl(&self.control, VT_ACTIVATE, number.into())
+    }
+
+    pub fn key_symbol(&self, table: u8, key: u8) -> io::Result<u16> {
+        #[repr(C)]
+        struct KeyEntry {
+            table: u8,
+            key: u8,
+            value: u16,
+        }
+        let mut entry = KeyEntry {
+            table,
+            key,
+            value: 0,
+        };
+        read_ioctl(&self.device, 0x4b46, &mut entry)?; // KDGKBENT
+        Ok(entry.value)
+    }
+
+    pub fn composition(&self) -> io::Result<Vec<[u32; 3]>> {
+        #[repr(C)]
+        struct Diacritics {
+            count: u32,
+            entries: [[u32; 3]; 256],
+        }
+        let mut table = Diacritics {
+            count: 0,
+            entries: [[0; 3]; 256],
+        };
+        read_ioctl(&self.device, 0x4bfa, &mut table)?; // KDGKBDIACRUC
+        Ok(table.entries[..(table.count as usize).min(256)].to_vec())
     }
 
     pub fn font(&self) -> io::Result<Font> {
@@ -237,7 +218,7 @@ pub struct Font {
     pub width: usize,
     pub height: usize,
     bytes: Vec<u8>,
-    glyphs: HashMap<char, usize>,
+    glyphs: BTreeMap<char, usize>,
 }
 
 impl Font {
@@ -283,7 +264,7 @@ struct VarInfo {
 #[derive(Default)]
 struct FixInfo {
     id: [u8; 16],
-    smem_start: c_ulong,
+    smem_start: usize,
     smem_len: u32,
     kind: u32,
     type_aux: u32,
@@ -292,25 +273,73 @@ struct FixInfo {
     ypanstep: u16,
     ywrapstep: u16,
     line_length: u32,
-    mmio_start: c_ulong,
+    mmio_start: usize,
     mmio_len: u32,
     accel: u32,
     capabilities: u16,
     reserved: [u16; 2],
 }
 
-pub struct Framebuffer {
-    file: File,
-    var: VarInfo,
-    pitch: usize,
+enum DisplayTarget {
+    Framebuffer {
+        file: File,
+        pitch: usize,
+        base: usize,
+        shifts: [u32; 3],
+    },
+    Drm(crate::drm::Drm),
+}
+
+pub struct Display {
+    target: DisplayTarget,
     bytes: Vec<u8>,
     painted_rows: Vec<Vec<(char, u32, u32, bool)>>,
     pub width: usize,
     pub height: usize,
 }
-impl Framebuffer {
-    pub fn open() -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
+
+impl Display {
+    pub fn open(active: bool) -> io::Result<Self> {
+        if active {
+            match crate::drm::Drm::open() {
+                Ok(drm) => {
+                    let (width, height) = (drm.width(), drm.height());
+                    io::log(format_args!("flt: DRM/KMS display {width}x{height}"));
+                    return Ok(Self::new(DisplayTarget::Drm(drm), width, height));
+                }
+                Err(error) => io::log(format_args!(
+                    "flt: DRM unavailable ({error}), trying framebuffer"
+                )),
+            }
+        }
+        Self::open_framebuffer()
+    }
+
+    fn new(target: DisplayTarget, width: usize, height: usize) -> Self {
+        Self {
+            target,
+            bytes: vec![0; width * height * 4],
+            painted_rows: Vec::new(),
+            width,
+            height,
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if let DisplayTarget::Drm(drm) = &mut self.target {
+            drm.pause();
+        }
+    }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        if let DisplayTarget::Drm(drm) = &mut self.target {
+            drm.resume()?;
+        }
+        Ok(())
+    }
+
+    fn open_framebuffer() -> io::Result<Self> {
+        let file = File::open("/dev/fb0", RDWR)?;
         let mut var = VarInfo::default();
         let mut fix = FixInfo::default();
         read_ioctl(&file, 0x4600, &mut var)?;
@@ -343,21 +372,27 @@ impl Framebuffer {
                 "FLT requires a packed 32-bit true-color framebuffer up to 4096x2160",
             ));
         }
-        Ok(Self {
-            file,
-            var,
-            pitch,
-            bytes: vec![0; width * height * 4],
-            painted_rows: Vec::new(),
+        let shifts = [var.red.offset, var.green.offset, var.blue.offset];
+        let base = y * pitch + x * 4;
+        io::log(format_args!("flt: framebuffer display {width}x{height}"));
+        Ok(Self::new(
+            DisplayTarget::Framebuffer {
+                file,
+                pitch,
+                base,
+                shifts,
+            },
             width,
             height,
-        })
+        ))
     }
 
     fn pixel(&self, color: u32) -> [u8; 4] {
-        (((color >> 16 & 255) << self.var.red.offset)
-            | ((color >> 8 & 255) << self.var.green.offset)
-            | ((color & 255) << self.var.blue.offset))
+        let [r, g, b] = match &self.target {
+            DisplayTarget::Drm(_) => [16, 8, 0],
+            DisplayTarget::Framebuffer { shifts, .. } => *shifts,
+        };
+        (((color >> 16 & 255) << r) | ((color >> 8 & 255) << g) | ((color & 255) << b))
             .to_ne_bytes()
     }
 
@@ -374,6 +409,7 @@ impl Framebuffer {
         let full = self.painted_rows.is_empty();
         self.painted_rows.resize_with(terminal.rows, Vec::new);
         let cursor = terminal.cursor_position();
+        let mut updated = false;
         for y in 0..terminal.rows {
             let cells: Vec<_> = terminal
                 .viewport_row(y)
@@ -384,7 +420,7 @@ impl Framebuffer {
                     let mut fg = cell.fg;
                     let mut bg = cell.bg;
                     if terminal.selected(index) || cursor == Some(index) {
-                        std::mem::swap(&mut fg, &mut bg);
+                        core::mem::swap(&mut fg, &mut bg);
                     }
                     if pointer == Some(index) {
                         bg = 0x545454;
@@ -409,10 +445,14 @@ impl Framebuffer {
                 }
             }
             self.painted_rows[y] = cells;
+            updated = true;
             self.flush_lines(y * font.height, (y + 1) * font.height)?;
         }
         if full {
             self.flush_lines(terminal.rows * font.height, self.height)?;
+        }
+        if updated && let DisplayTarget::Drm(drm) = &self.target {
+            drm.present()?;
         }
         Ok(())
     }
@@ -422,19 +462,23 @@ impl Framebuffer {
             return Ok(());
         }
         let line = self.width * 4;
-        let base = self.var.yoffset as usize * self.pitch + self.var.xoffset as usize * 4;
-        if line == self.pitch {
-            self.file
-                .seek(SeekFrom::Start((base + start * line) as u64))?;
-            self.file.write_all(&self.bytes[start * line..end * line])
-        } else {
-            for y in start..end {
-                self.file
-                    .seek(SeekFrom::Start((base + y * self.pitch) as u64))?;
-                self.file.write_all(&self.bytes[y * line..(y + 1) * line])?;
+        match &mut self.target {
+            DisplayTarget::Drm(drm) => drm.write_rows(start, end, &self.bytes),
+            DisplayTarget::Framebuffer {
+                file, pitch, base, ..
+            } => {
+                if line == *pitch {
+                    file.seek((*base + start * line) as u64)?;
+                    file.write_all(&self.bytes[start * line..end * line])?;
+                } else {
+                    for y in start..end {
+                        file.seek((*base + y * *pitch) as u64)?;
+                        file.write_all(&self.bytes[y * line..(y + 1) * line])?;
+                    }
+                }
             }
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -443,9 +487,7 @@ pub fn login_pty(
     rows: usize,
     width: usize,
     height: usize,
-    program: &str,
 ) -> io::Result<(File, Child)> {
-    use std::os::fd::FromRawFd;
     #[repr(C)]
     struct WinSize {
         rows: u16,
@@ -453,25 +495,11 @@ pub fn login_pty(
         width: u16,
         height: u16,
     }
-    // Linux O_RDWR | O_CLOEXEC. Ownership transfers to File immediately.
-    let fd = unsafe { posix_openpt(2 | 0o2000000 | NOCTTY | NONBLOCK) };
-    check(fd)?;
-    let master = unsafe { File::from_raw_fd(fd) };
-    check(unsafe { grantpt(fd) })?;
-    check(unsafe { unlockpt(fd) })?;
-    let mut path = [0u8; 128];
-    let result = unsafe { ptsname_r(fd, path.as_mut_ptr().cast(), path.len()) };
-    if result != 0 {
-        return Err(io::Error::from_raw_os_error(result));
-    }
-    let path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(NOCTTY)
-        .open(std::path::Path::new(std::ffi::OsStr::from_bytes(
-            path.to_bytes(),
-        )))?;
+    let master = File::open("/dev/ptmx", RDWR | NOCTTY | NONBLOCK)?;
+    let mut index = 0u32;
+    read_ioctl(&master, 0x80045430, &mut index)?; // TIOCGPTN
+    read_ioctl(&master, 0x40045431, &mut 0i32)?; // TIOCSPTLCK
+    let slave = File::open(&format!("/dev/pts/{index}"), RDWR | NOCTTY)?;
     let mut size = WinSize {
         rows: rows as u16,
         cols: cols as u16,
@@ -479,25 +507,7 @@ pub fn login_pty(
         height: height as u16,
     };
     read_ioctl(&master, TIOCSWINSZ, &mut size)?;
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TERM", "xterm-256color")
-        .env("COLORTERM", "truecolor")
-        .env("LANG", "C.UTF-8")
-        .stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave));
-    // pre_exec runs after std installs the slave on fd 0. Only system calls
-    // and error construction are used between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            check(setsid())?;
-            check(ioctl(0, TIOCSCTTY, 0 as c_ulong))
-        });
-    }
-    Ok((master, command.spawn()?))
+    Ok((master, Child::spawn_login(&slave)?))
 }
 
 pub const CLIPBOARD_LIMIT: usize = 100 * 1024 * 1024;
@@ -516,25 +526,22 @@ impl Clipboard {
         }
         // Anonymous, private, readable and writable. A failed lock rejects the
         // copy, so clipboard pages cannot get written to swap.
-        let raw = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) };
-        if raw as isize == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast()).expect("Linux mmap returned a null mapping");
+        let raw = io::map_anon(len)?;
+        let ptr = NonNull::new(raw).expect("Linux mmap returned a null mapping");
         let mapping = Self { ptr, len };
-        check(unsafe { madvise(raw, len, 16) })?; // MADV_DONTDUMP
-        check(unsafe { madvise(raw, len, 10) })?; // MADV_DONTFORK
-        check(unsafe { mlock(raw, len) })?;
+        io::advise(raw, len, 16)?; // MADV_DONTDUMP
+        io::advise(raw, len, 10)?; // MADV_DONTFORK
+        io::lock(raw, len)?;
         Ok(mapping)
     }
 
     pub fn bytes(&self) -> &[u8] {
         // Mapping is live and owned exclusively by this object.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
     pub fn fill(&mut self, terminal: &Terminal) {
         let mut offset = 0;
-        let destination = unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) };
+        let destination = unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) };
         terminal.selection_chars(|ch| {
             let end = offset + ch.len_utf8();
             ch.encode_utf8(&mut destination[offset..end]);
@@ -548,13 +555,13 @@ impl Drop for Clipboard {
         for offset in 0..self.len {
             unsafe { self.ptr.as_ptr().add(offset).write_volatile(0) };
         }
-        unsafe { munmap(self.ptr.as_ptr().cast(), self.len) };
+        unsafe { io::unmap(self.ptr.as_ptr(), self.len) };
     }
 }
 
 pub fn axis_range(file: &File, code: u16) -> Option<(i32, i32)> {
     // EVIOCGABS(code), reading struct input_absinfo (six i32 fields).
     let mut info = [0i32; 6];
-    read_ioctl(file, 0x80184540 + c_ulong::from(code), &mut info).ok()?;
+    read_ioctl(file, 0x80184540 + usize::from(code), &mut info).ok()?;
     (info[1] < info[2]).then_some((info[1], info[2]))
 }

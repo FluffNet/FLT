@@ -1,10 +1,9 @@
 use crate::input::{Devices, Event};
-use crate::linux::{CLIPBOARD_LIMIT, Clipboard, Framebuffer, Vt, login_pty, protect_process};
+use crate::linux::{CLIPBOARD_LIMIT, Clipboard, Display, Vt, login_pty, protect_process};
+use crate::os::{self as io, File};
 use crate::terminal::Terminal;
-use std::collections::VecDeque;
-use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
@@ -24,6 +23,7 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 struct Paste {
     offset: usize,
     bracketed: bool,
+    preceding: usize,
 }
 impl Paste {
     fn next<'a>(&self, text: &'a [u8]) -> &'a [u8] {
@@ -47,30 +47,30 @@ fn enqueue(queue: &mut VecDeque<u8>, text: &[u8]) {
     }
 }
 
-pub fn run() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--vt") {
+pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
+    if flag != "--vt" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: flt --vt NUMBER",
         ));
     }
-    let number: u16 = args
-        .next()
-        .and_then(|arg| arg.parse().ok())
+    let number = number
+        .parse()
+        .ok()
         .filter(|n| (1..=63).contains(n))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "VT must be 1 through 63"))?;
-    if args.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unexpected arguments",
-        ));
-    }
 
     protect_process(on_signal)?;
     let vt = Vt::open(number)?;
     let font = vt.font()?;
-    let mut display = Framebuffer::open()?;
+    // A manually started spare VT may become active just after service startup.
+    for _ in 0..75 {
+        if vt.is_active()? || STOP.load(Relaxed) {
+            break;
+        }
+        io::sleep_ms(10);
+    }
+    let mut display = Display::open(vt.is_active()?)?;
     let cols = display.width / font.width;
     let rows = display.height / font.height;
     if cols == 0 || rows == 0 || cols > 512 || rows > 270 {
@@ -79,11 +79,10 @@ pub fn run() -> io::Result<()> {
             "unsupported framebuffer/font dimensions",
         ));
     }
-    let mut devices = Devices::open(display.width, display.height)?;
+    let mut devices = Devices::open(display.width, display.height, &vt)?;
     let mut terminal = Terminal::new(cols, rows);
     vt.enter()?;
-    let (mut pty, mut child) =
-        login_pty(cols, rows, display.width, display.height, "/usr/bin/login")?;
+    let (mut pty, mut child) = login_pty(cols, rows, display.width, display.height)?;
     let mut clipboard: Option<Clipboard> = None;
     let mut paste: Option<Paste> = None;
     let mut queue = VecDeque::new();
@@ -94,11 +93,13 @@ pub fn run() -> io::Result<()> {
     while !STOP.load(Relaxed) && child.try_wait()?.is_none() {
         if RELEASE.swap(false, Relaxed) {
             dragging = false;
+            display.pause();
             vt.acknowledge_switch(false)?;
         }
         let acquire = ACQUIRE.swap(false, Relaxed);
         if acquire {
             vt.acknowledge_switch(true)?;
+            display.resume()?;
         }
         let active = vt.is_active()?;
         let mut dirty = active && (!was_active || acquire);
@@ -119,6 +120,7 @@ pub fn run() -> io::Result<()> {
         devices.poll(
             active && was_active && !acquire,
             terminal.application_cursor,
+            &vt,
             |event, point| {
                 if switch.is_some() || RELEASE.load(Relaxed) {
                     return;
@@ -146,9 +148,9 @@ pub fn run() -> io::Result<()> {
                                     value.fill(&terminal);
                                     clipboard = Some(value);
                                 }
-                                Err(error) => {
-                                    eprintln!("flt: could not lock clipboard memory: {error}")
-                                }
+                                Err(error) => io::log(format_args!(
+                                    "flt: could not lock clipboard memory: {error}"
+                                )),
                             }
                         }
                     }
@@ -156,6 +158,7 @@ pub fn run() -> io::Result<()> {
                         paste = Some(Paste {
                             offset: 0,
                             bracketed: terminal.bracketed_paste,
+                            preceding: queue.len(),
                         });
                         terminal.follow_output();
                     }
@@ -190,11 +193,21 @@ pub fn run() -> io::Result<()> {
         }
 
         if let (Some(pasting), Some(clipboard)) = (&mut paste, &clipboard) {
-            let pending = pasting.next(clipboard.bytes());
-            if pending.is_empty() {
-                paste = None;
+            if pasting.preceding != 0 {
+                let available = queue.as_slices().0;
+                let sent = write_some(
+                    &mut pty,
+                    &available[..available.len().min(pasting.preceding)],
+                )?;
+                queue.drain(..sent);
+                pasting.preceding -= sent;
             } else {
-                pasting.offset += write_some(&mut pty, &pending[..pending.len().min(8192)])?;
+                let pending = pasting.next(clipboard.bytes());
+                if pending.is_empty() {
+                    paste = None;
+                } else {
+                    pasting.offset += write_some(&mut pty, &pending[..pending.len().min(8192)])?;
+                }
             }
         } else if !queue.is_empty() {
             let written = write_some(&mut pty, queue.as_slices().0)?;
@@ -208,18 +221,20 @@ pub fn run() -> io::Result<()> {
             display.paint(&font, &terminal, pointer, !was_active || acquire)?;
         }
         was_active = active;
-        std::thread::sleep(Duration::from_millis(10));
+        io::sleep_ms(10);
     }
     drop(clipboard);
     drop(pty);
-    if child.try_wait()?.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if child.try_wait()?.is_some_and(|status| status != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "console login exited unsuccessfully",
+        ));
     }
     Ok(())
 }
 
-fn write_some(target: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
+fn write_some(target: &mut File, bytes: &[u8]) -> io::Result<usize> {
     match target.write(bytes) {
         Err(error)
             if matches!(
@@ -242,6 +257,7 @@ mod tests {
         let mut paste = Paste {
             offset: 0,
             bracketed: true,
+            preceding: 0,
         };
         assert_eq!(paste.next(b"abc"), PASTE_START);
         paste.offset += PASTE_START.len();
