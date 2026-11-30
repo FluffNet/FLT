@@ -10,6 +10,8 @@ Use Ctrl+Plus or Ctrl+Minus to change text size during a local session, and Ctrl
 
 Use Ctrl+Backspace to delete the previous word in the shell, like Ctrl+W.
 
+Num Lock starts on at each login prompt. You can still toggle it with the Num Lock key.
+
 The mouse pointer appears when FLT detects a pointer device or when you move it. It hides as soon as you type or unplug the active mouse, and after two seconds without movement.
 
 ## Optional Unicode fallback font

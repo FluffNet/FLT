@@ -42,18 +42,23 @@ struct Device {
 
 impl Devices {
     pub fn open(width: usize, height: usize, vt: &Vt) -> io::Result<Self> {
+        let locks = vt.keyboard_led_flags()?;
+        let keyboard = Keyboard {
+            composition: vt.composition()?,
+            locks: locks | NUM_LOCK,
+            accent: None,
+            compose_next: false,
+        };
+        if keyboard.locks != locks {
+            keyboard.sync_leds(vt);
+        }
         let mut devices = Self {
             devices: Vec::new(),
             pointer: None,
             pointer_source: None,
             pointer_deadline: None,
             size: (width, height),
-            keyboard: Keyboard {
-                composition: vt.composition()?,
-                locks: vt.keyboard_led_flags()?,
-                accent: None,
-                compose_next: false,
-            },
+            keyboard,
             polls_until_scan: 50,
         };
         devices.scan(true);
@@ -245,6 +250,12 @@ struct Keyboard {
 }
 
 impl Keyboard {
+    fn sync_leds(&self, vt: &Vt) {
+        if let Err(error) = vt.set_keyboard_led_flags(self.locks) {
+            io::log(format_args!("flt: update keyboard indicators: {error}"));
+        }
+    }
+
     fn key(
         &mut self,
         vt: &Vt,
@@ -278,9 +289,7 @@ impl Keyboard {
                 } else {
                     self.locks ^= lock;
                 }
-                if let Err(error) = vt.set_keyboard_led_flags(self.locks) {
-                    io::log(format_args!("flt: update keyboard indicators: {error}"));
-                }
+                self.sync_leds(vt);
             }
             return None;
         }

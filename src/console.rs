@@ -90,9 +90,9 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
     io::log(format_args!("flt: Hack {}x{}", font.width, font.height));
     let cols = display.width / font.width;
     let rows = display.height / font.height;
+    vt.enter()?;
     let mut devices = Devices::open(display.width, display.height, &vt)?;
     let mut terminal = Terminal::new(cols, rows);
-    vt.enter()?;
     let (mut pty, mut child) = login_pty(cols, rows, display.width, display.height)?;
     let mut clipboard: Option<Clipboard> = None;
     let mut paste: Option<Paste> = None;
