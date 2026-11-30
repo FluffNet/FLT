@@ -1,3 +1,4 @@
+use crate::bitmap::Bitmap;
 use crate::os::{self as io, Child, File, NOCTTY, NONBLOCK, RDWR};
 use crate::terminal::Terminal;
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
@@ -203,6 +204,20 @@ impl Vt {
             height: op.height as usize,
             bytes,
             glyphs,
+            fallback: match Bitmap::load("/etc/flt/unifont.hex") {
+                Ok(fallback) => {
+                    io::log(format_args!(
+                        "flt: loaded {} fallback glyphs",
+                        fallback.len()
+                    ));
+                    Some(fallback)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    io::log(format_args!("flt: skipping fallback font: {error}"));
+                    None
+                }
+            },
         })
     }
 }
@@ -219,6 +234,7 @@ pub struct Font {
     pub height: usize,
     bytes: Vec<u8>,
     glyphs: BTreeMap<char, usize>,
+    fallback: Option<Bitmap>,
 }
 
 impl Font {
@@ -293,7 +309,7 @@ enum DisplayTarget {
 pub struct Display {
     target: DisplayTarget,
     bytes: Vec<u8>,
-    painted_rows: Vec<Vec<(char, [char; 3], u32, u32, bool)>>,
+    painted_rows: Vec<Vec<(char, [char; 3], u32, u32, bool, u8)>>,
     pub width: usize,
     pub height: usize,
 }
@@ -425,25 +441,52 @@ impl Display {
                     if pointer == Some(index) {
                         bg = 0x545454;
                     }
-                    (cell.ch, cell.marks, fg, bg, cell.bold)
+                    (cell.ch, cell.marks, fg, bg, cell.bold, cell.span)
                 })
                 .collect();
             if cells == self.painted_rows[y] {
                 continue;
             }
-            for (x, &(ch, marks, fg, bg, bold)) in cells.iter().enumerate() {
+            for (x, &(ch, marks, fg, bg, bold, span)) in cells.iter().enumerate() {
+                let previous = x.checked_sub(1).and_then(|i| cells.get(i));
+                let base = if span == 0 {
+                    previous.map_or(' ', |cell| cell.0)
+                } else {
+                    ch
+                };
+                let wide = span != 1;
+                let fallback = font
+                    .fallback
+                    .as_ref()
+                    .filter(|_| !font.glyphs.contains_key(&base));
+                let glyph = fallback.and_then(|font| font.glyph(base));
+                let overlays =
+                    marks.map(|mark| font.fallback.as_ref().and_then(|font| font.glyph(mark)));
                 let fg = self.pixel(fg);
                 let bg = self.pixel(bg);
                 for dy in 0..font.height {
                     for dx in 0..font.width {
                         let offset =
                             ((y * font.height + dy) * self.width + x * font.width + dx) * 4;
-                        let set = font.bit(ch, dx, dy)
-                            || bold && dx > 0 && font.bit(ch, dx - 1, dy)
-                            || marks.iter().any(|mark| {
+                        let offset_x = if span == 0 { dx + font.width } else { dx };
+                        let bit = |column| {
+                            if let Some(glyph) = glyph {
+                                glyph.bit(column, dy, font.width, font.height, wide)
+                            } else {
+                                span != 0 && font.bit(ch, column, dy)
+                            }
+                        };
+                        let set = bit(offset_x)
+                            || bold && offset_x > 0 && bit(offset_x - 1)
+                            || marks.iter().zip(overlays).any(|(mark, glyph)| {
                                 *mark != '\0'
-                                    && font.glyphs.contains_key(mark)
-                                    && font.bit(*mark, dx, dy)
+                                    && if font.glyphs.contains_key(mark) {
+                                        font.bit(*mark, dx, dy)
+                                    } else {
+                                        glyph.is_some_and(|glyph| {
+                                            glyph.bit(dx, dy, font.width, font.height, false)
+                                        })
+                                    }
                             });
                         self.bytes[offset..offset + 4].copy_from_slice(if set { &fg } else { &bg });
                     }

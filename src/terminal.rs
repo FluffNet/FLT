@@ -12,7 +12,7 @@ const DEFAULT_BG: u32 = PALETTE[0];
 pub struct Cell {
     pub ch: char,
     pub marks: [char; 3],
-    span: u8,
+    pub span: u8,
     pub fg: u32,
     pub bg: u32,
     pub bold: bool,

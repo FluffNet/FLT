@@ -6,6 +6,10 @@ FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux vir
 
 The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
+## Optional Unicode fallback font
+
+FLT checks the kernel console font first. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
+
 ## Local clipboard
 
 - Left-drag to highlight visible console text.
