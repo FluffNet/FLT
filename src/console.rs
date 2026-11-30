@@ -1,5 +1,8 @@
+use crate::console_font::{DEFAULT_ZOOM, ZOOM_SIZES};
 use crate::input::{Devices, Event};
-use crate::linux::{CLIPBOARD_LIMIT, Clipboard, Display, Vt, login_pty, protect_process};
+use crate::linux::{
+    CLIPBOARD_LIMIT, Clipboard, Display, Vt, login_pty, protect_process, resize_pty,
+};
 use crate::os::{self as io, File};
 use crate::terminal::Terminal;
 use alloc::collections::VecDeque;
@@ -65,7 +68,8 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
     protect_process(on_signal)?;
     io::name_terminal_process()?;
     let vt = Vt::open(number)?;
-    let font = vt.font();
+    let mut font = vt.font();
+    let mut zoom = DEFAULT_ZOOM;
     // A manually started spare VT may become active just after service startup.
     for _ in 0..75 {
         if vt.is_active()? || STOP.load(Relaxed) {
@@ -105,7 +109,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             display.resume()?;
         }
         let active = vt.is_active()?;
-        let redraw = active && (display.check_hotplug() || !was_active || acquire);
+        let mut redraw = active && (display.check_hotplug() || !was_active || acquire);
         let mut dirty = redraw;
         for _ in 0..8 {
             match pty.read(&mut output) {
@@ -121,6 +125,7 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
             }
         }
         let mut switch = None;
+        let mut requested_zoom = zoom;
         devices.poll(
             active && was_active && !acquire,
             terminal.application_cursor,
@@ -130,7 +135,8 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                     return;
                 }
                 let pointer = point.map(|(x, y)| {
-                    (y / font.height).min(rows - 1) * cols + (x / font.width).min(cols - 1)
+                    (y / font.height).min(terminal.rows - 1) * terminal.cols
+                        + (x / font.width).min(terminal.cols - 1)
                 });
                 match event {
                     Event::Text(text) => {
@@ -177,6 +183,11 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                         });
                     }
                     Event::Switch(number) => switch = Some(number),
+                    Event::Zoom(step) => {
+                        requested_zoom = requested_zoom
+                            .saturating_add_signed(step.into())
+                            .min(ZOOM_SIZES.len() - 1);
+                    }
                     Event::Select(true) => {
                         dragging = pointer.is_some();
                         terminal.selection = pointer.map(|cell| (cell, cell));
@@ -192,6 +203,23 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
                 dirty = true;
             },
         );
+        if requested_zoom != zoom && !RELEASE.load(Relaxed) {
+            let (width, height) = ZOOM_SIZES[requested_zoom];
+            let cols = display.width / width;
+            let rows = display.height / height;
+            if (1..=512).contains(&cols) && (1..=270).contains(&rows) {
+                match resize_pty(&pty, cols, rows, display.width, display.height) {
+                    Ok(()) => {
+                        terminal.resize(cols, rows);
+                        (font.width, font.height) = (width, height);
+                        zoom = requested_zoom;
+                        dragging = false;
+                        redraw = true;
+                    }
+                    Err(error) => io::log(format_args!("flt: resize terminal: {error}")),
+                }
+            }
+        }
         if let Some(number) = switch {
             vt.switch(number)?;
         }
@@ -220,7 +248,8 @@ pub fn run([flag, number]: [&str; 2]) -> io::Result<()> {
 
         if active && dirty && !RELEASE.load(Relaxed) {
             let pointer = devices.pointer.map(|(x, y)| {
-                (y / font.height).min(rows - 1) * cols + (x / font.width).min(cols - 1)
+                (y / font.height).min(terminal.rows - 1) * terminal.cols
+                    + (x / font.width).min(terminal.cols - 1)
             });
             display.paint(&font, &terminal, pointer, redraw)?;
         }

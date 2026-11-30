@@ -10,7 +10,7 @@ mod builtin_font;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod console;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
-mod dejavu;
+mod console_font;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]
 mod drm;
 #[cfg(any(target_os = "none", all(test, target_os = "linux")))]

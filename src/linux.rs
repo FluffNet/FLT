@@ -1,4 +1,5 @@
 use crate::bitmap::Bitmap;
+use crate::console_font;
 use crate::os::{self as io, Child, File, NOCTTY, NONBLOCK, RDWR};
 use crate::terminal::{Cell, Terminal};
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
@@ -169,8 +170,8 @@ impl Vt {
                 Font::builtin()
             }
         };
-        font.width = crate::dejavu::WIDTH;
-        font.height = crate::dejavu::HEIGHT;
+        font.width = console_font::WIDTH;
+        font.height = console_font::HEIGHT;
         font.fallback = match Bitmap::load("/etc/flt/unifont.hex") {
             Ok(fallback) => {
                 io::log(format_args!(
@@ -185,10 +186,7 @@ impl Vt {
                 None
             }
         };
-        io::log(format_args!(
-            "flt: DejaVu Sans Mono {}x{}",
-            font.width, font.height
-        ));
+        io::log(format_args!("flt: Hack {}x{}", font.width, font.height));
         font
     }
 
@@ -487,7 +485,23 @@ impl Display {
         redraw: bool,
     ) -> io::Result<()> {
         let full = redraw || self.painted_rows.is_empty();
+        if full {
+            let used_width = terminal.cols * font.width * 4;
+            let used_height = terminal.rows * font.height;
+            let (text, bottom) = self.bytes.split_at_mut(used_height * self.width * 4);
+            for line in text.chunks_exact_mut(self.width * 4) {
+                line[used_width..].fill(0);
+            }
+            bottom.fill(0);
+        }
         self.painted_rows.resize_with(terminal.rows, Vec::new);
+        let source_columns: [usize; console_font::MAX_SIZE.0] = core::array::from_fn(|x| {
+            (x * console_font::WIDTH + console_font::WIDTH / 2) / font.width
+        });
+        let source_rows: [usize; console_font::MAX_SIZE.1] = core::array::from_fn(|y| {
+            (y * console_font::HEIGHT + console_font::HEIGHT / 2) / font.height
+                * console_font::WIDTH
+        });
         let cursor = terminal.cursor_position();
         let selection = terminal.selection_range();
         let mut updated = false;
@@ -511,6 +525,11 @@ impl Display {
             }
             self.paint_row.clear();
             self.paint_row.extend_from_slice(row);
+            if let Some(cell) = self.paint_row.last_mut().filter(|cell| cell.span == 2) {
+                cell.ch = ' ';
+                cell.marks = ['\0'; 3];
+                cell.span = 1;
+            }
             if let Some(range) = &selected {
                 for index in range.clone() {
                     let cell = &mut self.paint_row[index - first];
@@ -551,7 +570,7 @@ impl Display {
                 let gray = if wide {
                     None
                 } else {
-                    crate::dejavu::glyph(base, bold)
+                    console_font::glyph(base, bold)
                 };
                 let primary = font.glyphs.get(&base).copied();
                 let glyph = if gray.is_none() && primary.is_none() {
@@ -566,7 +585,7 @@ impl Display {
                     if mark == '\0' {
                         None
                     } else {
-                        crate::dejavu::glyph(mark, bold)
+                        console_font::glyph(mark, bold)
                     }
                 });
                 let overlays = marks.map(|mark| {
@@ -595,7 +614,7 @@ impl Display {
                                 span != 0 && font.bit(primary, column, dy)
                             }
                         };
-                        let index = dy * font.width + dx;
+                        let index = source_rows[dy] + source_columns[dx];
                         let mut coverage = if let Some(gray) = gray {
                             gray[index]
                         } else if bit(offset_x) || bold && offset_x > 0 && bit(offset_x - 1) {
@@ -675,6 +694,22 @@ pub fn login_pty(
     width: usize,
     height: usize,
 ) -> io::Result<(File, Child)> {
+    let master = File::open("/dev/ptmx", RDWR | NOCTTY | NONBLOCK)?;
+    let mut index = 0u32;
+    read_ioctl(&master, 0x80045430, &mut index)?; // TIOCGPTN
+    read_ioctl(&master, 0x40045431, &mut 0i32)?; // TIOCSPTLCK
+    let slave = File::open(&format!("/dev/pts/{index}"), RDWR | NOCTTY)?;
+    resize_pty(&master, cols, rows, width, height)?;
+    Ok((master, Child::spawn_login(&slave)?))
+}
+
+pub fn resize_pty(
+    pty: &File,
+    cols: usize,
+    rows: usize,
+    width: usize,
+    height: usize,
+) -> io::Result<()> {
     #[repr(C)]
     struct WinSize {
         rows: u16,
@@ -682,19 +717,13 @@ pub fn login_pty(
         width: u16,
         height: u16,
     }
-    let master = File::open("/dev/ptmx", RDWR | NOCTTY | NONBLOCK)?;
-    let mut index = 0u32;
-    read_ioctl(&master, 0x80045430, &mut index)?; // TIOCGPTN
-    read_ioctl(&master, 0x40045431, &mut 0i32)?; // TIOCSPTLCK
-    let slave = File::open(&format!("/dev/pts/{index}"), RDWR | NOCTTY)?;
     let mut size = WinSize {
         rows: rows as u16,
         cols: cols as u16,
         width: width as u16,
         height: height as u16,
     };
-    read_ioctl(&master, TIOCSWINSZ, &mut size)?;
-    Ok((master, Child::spawn_login(&slave)?))
+    read_ioctl(pty, TIOCSWINSZ, &mut size)
 }
 
 pub const CLIPBOARD_LIMIT: usize = 100 * 1024 * 1024;

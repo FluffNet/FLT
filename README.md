@@ -2,13 +2,15 @@
 
 Based on [KMSCON](https://github.com/kmscon/kmscon). FLT is an independent Rust implementation of a local Linux virtual console for Fluff Linux and Fluff Linux Server.
 
-FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input and detects newly connected input devices, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses bundled, antialiased DejaVu Sans Mono at the same 11×20 cell size as the KMSCON VM and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
+FLT 0.1 is a prototype. It renders directly through DRM/KMS on a local Linux virtual console, with a 32-bit framebuffer fallback. It reads evdev input and detects newly connected input devices, uses the active Linux virtual-console keymap and its compose table, and starts the system login in a PTY. It uses bundled, antialiased Hack at an 11×20 default cell size and supports a custom ANSI palette, 256 colors, true color, basic alternate-screen applications, mouse selection, and scrollback.
 
 The release executable uses Rust's `core` and `alloc` and calls the Linux kernel directly. It has no third-party Cargo dependencies, C runtime, or shared-library dependencies. The host system supplies the kernel, drivers, console fonts and keymaps, and `/usr/bin/login`.
 
+Use Ctrl+Plus or Ctrl+Minus to change text size during a local session. The keypad plus and minus keys work too. FLT updates the terminal grid and notifies the running application when the size changes.
+
 ## Optional Unicode fallback font
 
-FLT uses its bundled DejaVu Sans Mono by default. Additional glyphs can come from the kernel font, the built-in VGA bitmap, or the optional HEX font. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open.
+The bundled font includes DejaVu Sans Mono for additional glyphs, box drawing and combining marks. Additional glyphs can come from the kernel font, the built-in VGA bitmap, or the optional HEX font. To supply more glyphs, place an uncompressed [GNU Unifont HEX font](https://unifoundry.com/unifont/index.html) at `/etc/flt/unifont.hex`. FLT loads it when a console process starts. It supports 8×16 and 16×16 bitmap glyphs, including supplementary Unicode code points if the file contains them. Wide glyphs use two terminal cells. Font coverage depends on the chosen file. Bidirectional layout, script shaping, and color emoji remain open. Include the [Hack](assets/Hack-LICENSE) and [DejaVu](assets/DejaVu-LICENSE) font notices when distributing the binary.
 
 ## Local clipboard
 

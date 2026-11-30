@@ -52,6 +52,29 @@ impl Screen {
             wrapped: false,
         }
     }
+
+    fn resize(&mut self, cols: usize, rows: usize, mut history: Option<&mut History>) -> usize {
+        let scroll = self.y.saturating_sub(rows - 1);
+        for row in self.rows.drain(..scroll) {
+            if let Some(history) = history.as_deref_mut() {
+                history.push(&row);
+            }
+        }
+        self.rows.resize_with(rows, Vec::new);
+        for row in &mut self.rows {
+            if row.len() < cols {
+                row.resize(cols, Cell::default());
+            }
+        }
+        self.x = self.x.min(cols - 1);
+        self.y -= scroll;
+        self.saved.0 = self.saved.0.min(cols - 1);
+        self.saved.1 = self.saved.1.saturating_sub(scroll).min(rows - 1);
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.wrapped = false;
+        scroll
+    }
 }
 
 struct History {
@@ -81,14 +104,28 @@ impl History {
     fn push(&mut self, row: &[Cell]) {
         if self.len() == HISTORY {
             let start = self.oldest * self.columns;
-            self.cells[start..start + self.columns].copy_from_slice(row);
+            let slot = &mut self.cells[start..start + self.columns];
+            slot[..row.len()].copy_from_slice(row);
+            slot[row.len()..].fill(Cell::default());
             self.oldest = (self.oldest + 1) % HISTORY;
         } else {
             if self.cells.capacity() == 0 {
                 // Reserve one mapping; Linux commits its pages as rows arrive.
                 self.cells.reserve_exact(self.columns * HISTORY);
             }
+            let end = self.cells.len() + self.columns;
             self.cells.extend_from_slice(row);
+            self.cells.resize(end, Cell::default());
+        }
+    }
+
+    fn widen(&mut self, columns: usize) {
+        if columns > self.columns {
+            let mut wider = Self::new(columns);
+            for index in 0..self.len() {
+                wider.push(self.row(index));
+            }
+            *self = wider;
         }
     }
 
@@ -158,13 +195,33 @@ impl Terminal {
 
     pub fn viewport_row(&self, y: usize) -> &[Cell] {
         let row = self.history.len() - self.offset + y;
-        if self.offset > 0 && row < self.history.len() {
+        let cells = if self.offset > 0 && row < self.history.len() {
             self.history.row(row)
         } else if self.offset > 0 {
             &self.screen.rows[row - self.history.len()]
         } else {
             &self.screen.rows[y]
+        };
+        &cells[..self.cols]
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
         }
+        self.history.widen(cols);
+        if let Some(screen) = &mut self.primary {
+            screen.resize(cols, rows, Some(&mut self.history));
+            self.screen.resize(cols, rows, None);
+        } else {
+            let scrolled = self.screen.resize(cols, rows, Some(&mut self.history));
+            if self.offset != 0 {
+                self.offset = (self.offset + scrolled).min(self.history.len());
+            }
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.selection = None;
     }
 
     pub fn cursor_position(&self) -> Option<usize> {
@@ -596,7 +653,7 @@ impl Terminal {
                 _ => {}
             },
             b'@' | b'P' | b'X' => {
-                let row = &mut self.screen.rows[y][x..];
+                let row = &mut self.screen.rows[y][x..self.cols];
                 let count = n.min(row.len());
                 match command {
                     b'@' => {
@@ -788,6 +845,36 @@ mod tests {
     }
 
     #[test]
+    fn resize_keeps_scrollback_and_text_hidden_by_a_narrower_grid() {
+        let mut terminal = Terminal::new(8, 4);
+        terminal.feed(b"old line\r\n12345678\r\nthird\r\nlast", |_| {});
+        terminal.resize(4, 2);
+        assert_eq!(terminal.cursor_position(), Some(7));
+        assert_eq!(terminal.viewport_row(0)[0].ch, 't');
+        terminal.scroll_view(1);
+        assert_eq!(terminal.viewport_row(0)[3].ch, '4');
+        terminal.resize(10, 4);
+        assert_eq!(terminal.viewport_row(0)[7].ch, '8');
+        assert_eq!(terminal.viewport_row(0)[9].ch, ' ');
+        terminal.scroll_view(1);
+        assert_eq!(terminal.viewport_row(0)[0].ch, 'o');
+    }
+
+    #[test]
+    fn resize_keeps_the_saved_screen_valid_while_an_application_is_open() {
+        let mut terminal = Terminal::new(8, 4);
+        terminal.feed(b"prompt\x1b[?1049h\x1b[4;8H\x1b[s", |_| {});
+        terminal.resize(4, 2);
+        assert_eq!(terminal.cursor_position(), Some(7));
+        terminal.feed(b"\x1b[H\x1b[u", |_| {});
+        assert_eq!(terminal.cursor_position(), Some(7));
+        terminal.resize(9, 5);
+        terminal.feed(b"\x1b[?1049l", |_| {});
+        assert_eq!(terminal.viewport_row(0)[5].ch, 't');
+        assert_eq!(terminal.viewport_row(4).len(), 9);
+    }
+
+    #[test]
     fn arbitrary_stream_chunks_keep_screen_coordinates_in_bounds() {
         let mut terminal = Terminal::new(17, 5);
         let mut state = 0x8ef7_3315u32;
@@ -800,7 +887,10 @@ mod tests {
                 *byte = state as u8;
             }
             terminal.feed(&bytes, |_| {});
-            terminal.scroll_view((iteration % 7) - 3);
+            if iteration % 13 == 0 {
+                terminal.resize(iteration % 21 + 1, iteration % 8 + 1);
+            }
+            terminal.scroll_view((iteration % 7) as isize - 3);
             assert!(terminal.screen.x < terminal.cols && terminal.screen.y < terminal.rows);
             assert!(terminal.history.len() <= HISTORY);
             for y in 0..terminal.rows {

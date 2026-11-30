@@ -1,10 +1,25 @@
-// DejaVu Sans Mono and its bold face, rasterized at KMSCON's 11x20 cell size.
-// See assets/DejaVu-LICENSE for the source font's license.
+// Hack 3.003 regular and bold, rasterized at 18 pixels on an 11x20 cell.
+// DejaVu Sans Mono supplies additional glyphs, box drawing and combining marks.
+// See the font licenses in assets/.
 pub const WIDTH: usize = 11;
 pub const HEIGHT: usize = 20;
+pub const DEFAULT_ZOOM: usize = 3;
+pub const ZOOM_SIZES: [(usize, usize); 10] = [
+    (8, 15),
+    (9, 16),
+    (10, 18),
+    (WIDTH, HEIGHT),
+    (12, 22),
+    (13, 24),
+    (15, 27),
+    (17, 30),
+    (19, 34),
+    (22, 40),
+];
+pub const MAX_SIZE: (usize, usize) = ZOOM_SIZES[ZOOM_SIZES.len() - 1];
 const PIXELS: usize = WIDTH * HEIGHT;
 const ENTRY: usize = 4 + PIXELS * 2;
-const DATA: &[u8] = include_bytes!("../assets/dejavu-mono-11x20.bitmap");
+const DATA: &[u8] = include_bytes!("../assets/hack-mono-11x20.bitmap");
 
 pub fn glyph(ch: char, bold: bool) -> Option<&'static [u8]> {
     let key = ch as u32;

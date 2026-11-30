@@ -11,6 +11,7 @@ pub enum Event {
     Text(Vec<u8>),
     Copy,
     Paste,
+    Zoom(i8),
     Scroll(isize),
     Switch(u16),
     Move,
@@ -220,6 +221,18 @@ impl Keyboard {
             match symbol {
                 Some('c') => return (value == 1).then_some(Event::Copy),
                 Some('v') => return (value == 1).then_some(Event::Paste),
+                _ => {}
+            }
+        }
+        if ctrl && !alt && !alt_graph {
+            let character = if shift {
+                vt.key_symbol(1, key as u8).ok().and_then(symbol_char)
+            } else {
+                symbol_char(base)
+            };
+            match (base, character) {
+                (0x030a, _) | (_, Some('+' | '=')) => return Some(Event::Zoom(1)),
+                (0x030b, _) | (_, Some('-')) => return Some(Event::Zoom(-1)),
                 _ => {}
             }
         }
