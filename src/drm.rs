@@ -126,6 +126,21 @@ fn master(fd: &File, get: bool) -> io::Result<()> {
     unsafe { fd.ioctl(if get { 0x641e } else { 0x641f }, 0) }
 }
 
+fn enable_cursor_snapshot(fd: &File) -> bool {
+    // Atomic capability exposes the plane geometry properties. FLT still uses
+    // the legacy modeset API for primary scanout and DRM_SETPLANE for cursors.
+    let enable = |capability: u64| {
+        let setting = [capability, 1];
+        unsafe { fd.ioctl(0x4010_640d, setting.as_ptr() as usize) } // SET_CLIENT_CAP
+    };
+    if enable(3).is_err() {
+        // DRM_CLIENT_CAP_ATOMIC
+        return false;
+    }
+    let _ = enable(6); // DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT (virtual GPUs)
+    true
+}
+
 fn resources(fd: &File) -> io::Result<(Vec<u32>, Vec<u32>)> {
     let mut resources = Resources::default();
     request(fd, 0xa0, &mut resources)?;
@@ -323,6 +338,271 @@ fn bounded(count: u32) -> io::Result<usize> {
 struct SavedOutput {
     crtc: Crtc,
     connectors: Vec<u32>,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PlaneResources {
+    ids: u64,
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PlaneInfo {
+    id: u32,
+    crtc: u32,
+    fb: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    format_count: u32,
+    formats: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ObjectProperties {
+    ids: u64,
+    values: u64,
+    count: u32,
+    object: u32,
+    kind: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Property {
+    values: u64,
+    enum_blobs: u64,
+    id: u32,
+    flags: u32,
+    name: [u8; 32],
+    value_count: u32,
+    enum_blob_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CursorPlane {
+    id: u32,
+    crtc: u32,
+    fb: u32,
+    flags: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    source_x: u32,
+    source_y: u32,
+    source_height: u32,
+    source_width: u32,
+}
+
+impl CursorPlane {
+    fn hide(&self, fd: &File) -> io::Result<()> {
+        request(
+            fd,
+            0xb7,
+            &mut Self {
+                id: self.id,
+                ..Self::default()
+            },
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Framebuffer {
+    id: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitch: [u32; 4],
+    offsets: [u32; 4],
+    modifiers: [u64; 4],
+}
+
+struct SavedCursor {
+    plane: CursorPlane,
+    backing: Option<Framebuffer>,
+}
+
+impl SavedCursor {
+    fn capture(fd: &File, plane: CursorPlane) -> Self {
+        // A compositor can close a framebuffer while the plane still references it.
+        // Hold GEM references before detaching the cursor in case its ID expires.
+        let mut backing = Framebuffer {
+            id: plane.fb,
+            ..Framebuffer::default()
+        };
+        let backing = request(fd, 0xce, &mut backing).ok().map(|()| backing);
+        Self { plane, backing }
+    }
+
+    fn restore(&mut self, fd: &File) -> io::Result<()> {
+        let mut plane = self.plane;
+        match request(fd, 0xb7, &mut plane) {
+            Err(error) if error.raw_os_error() == Some(2) && self.backing.is_some() => (),
+            result => return result,
+        }
+
+        let backing = self.backing.as_mut().expect("checked cursor backing");
+        backing.id = 0;
+        request(fd, 0xb8, backing)?; // ADDFB2
+        plane.fb = backing.id;
+        let result = request(fd, 0xb7, &mut plane).and_then(|()| {
+            // Keep the replacement scanout attached without owning it past VT release.
+            request(fd, 0xd0, &mut [plane.fb, 0u32]) // CLOSEFB
+        });
+        if result.is_err() {
+            let _ = request(fd, 0xaf, &mut plane.fb); // RMFB
+        }
+        result
+    }
+
+    fn release_backing(&mut self, fd: &File) {
+        if let Some(backing) = self.backing.take() {
+            for (index, &handle) in backing.handles.iter().enumerate() {
+                if handle != 0 && !backing.handles[..index].contains(&handle) {
+                    let close = [handle, 0];
+                    let _ = unsafe { fd.ioctl(0x4008_6409, close.as_ptr() as usize) }; // GEM_CLOSE
+                }
+            }
+        }
+    }
+}
+
+fn cursor_snapshot(fd: &File) -> io::Result<Vec<SavedCursor>> {
+    let mut resources = PlaneResources::default();
+    request(fd, 0xb5, &mut resources)?;
+    let mut planes = vec![0u32; bounded(resources.count)?];
+    resources.ids = planes.as_mut_ptr() as u64;
+    request(fd, 0xb5, &mut resources)?;
+    if resources.count as usize > planes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "DRM planes changed during detection",
+        ));
+    }
+    let mut cursors = Vec::new();
+    for &id in &planes[..resources.count as usize] {
+        let mut plane = PlaneInfo {
+            id,
+            ..PlaneInfo::default()
+        };
+        request(fd, 0xb6, &mut plane)?;
+        if plane.crtc != 0
+            && plane.fb != 0
+            && let Some(cursor) = read_cursor_plane(fd, plane)?
+        {
+            cursors.push(cursor);
+        }
+    }
+    Ok(cursors
+        .into_iter()
+        .map(|plane| SavedCursor::capture(fd, plane))
+        .collect())
+}
+
+fn read_cursor_plane(fd: &File, plane: PlaneInfo) -> io::Result<Option<CursorPlane>> {
+    let mut properties = ObjectProperties {
+        object: plane.id,
+        kind: 0xeeeeeeee,
+        ..ObjectProperties::default()
+    };
+    request(fd, 0xb9, &mut properties)?;
+    let mut ids = vec![0u32; bounded(properties.count)?];
+    let mut values = vec![0u64; ids.len()];
+    properties.ids = ids.as_mut_ptr() as u64;
+    properties.values = values.as_mut_ptr() as u64;
+    request(fd, 0xb9, &mut properties)?;
+    if properties.count as usize > ids.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "DRM plane properties changed during detection",
+        ));
+    }
+    let mut geometry = [None; 8];
+    let mut is_cursor = false;
+    for (id, value) in ids.into_iter().zip(values).take(properties.count as usize) {
+        let mut property = Property {
+            id,
+            ..Property::default()
+        };
+        request(fd, 0xaa, &mut property)?;
+        let name = property
+            .name
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default();
+        let index = match name {
+            b"type" if value != 2 => return Ok(None),
+            b"type" => {
+                is_cursor = true;
+                continue;
+            }
+            b"CRTC_X" => 0,
+            b"CRTC_Y" => 1,
+            b"CRTC_W" => 2,
+            b"CRTC_H" => 3,
+            b"SRC_X" => 4,
+            b"SRC_Y" => 5,
+            b"SRC_H" => 6,
+            b"SRC_W" => 7,
+            _ => continue,
+        };
+        geometry[index] = Some(value as u32);
+    }
+    if !is_cursor {
+        return Ok(None);
+    }
+    let [
+        Some(x),
+        Some(y),
+        Some(width),
+        Some(height),
+        Some(source_x),
+        Some(source_y),
+        Some(source_height),
+        Some(source_width),
+    ] = geometry
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "could not read DRM cursor plane geometry",
+        ));
+    };
+    Ok(Some(CursorPlane {
+        id: plane.id,
+        crtc: plane.crtc,
+        fb: plane.fb,
+        x: x as i32,
+        y: y as i32,
+        width,
+        height,
+        source_x,
+        source_y,
+        source_height,
+        source_width,
+        ..CursorPlane::default()
+    }))
+}
+
+#[derive(Default)]
+struct SavedState {
+    outputs: Vec<SavedOutput>,
+    cursors: Vec<SavedCursor>,
+}
+
+impl SavedState {
+    fn release_cursor_backing(&mut self, fd: &File) {
+        for cursor in &mut self.cursors {
+            cursor.release_backing(fd);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -550,7 +830,8 @@ pub struct Drm {
     fd: File,
     outputs: Vec<Output>,
     active: bool,
-    saved: Vec<SavedOutput>,
+    saved: SavedState,
+    cursor_snapshot_supported: bool,
     touched: Vec<u32>,
     events: Option<Uevents>,
     device: alloc::string::String,
@@ -581,12 +862,14 @@ impl Drm {
 
     fn open_card(fd: File, index: u8) -> io::Result<Self> {
         master(&fd, true)?;
+        let cursor_snapshot_supported = enable_cursor_snapshot(&fd);
         let plans = probe(&fd)?;
         let mut display = Self {
             fd,
             outputs: Vec::new(),
             active: true,
-            saved: Vec::new(),
+            saved: SavedState::default(),
+            cursor_snapshot_supported,
             touched: Vec::new(),
             events: Uevents::open().ok(),
             device: format!("dri/card{index}"),
@@ -594,7 +877,7 @@ impl Drm {
             refresh_pending: false,
             poll_ticks: 0,
         };
-        display.saved = snapshot(&display.fd)?;
+        display.saved = snapshot(&display.fd, display.cursor_snapshot_supported)?;
         display.reconcile(&plans, false)?;
         if display.outputs.is_empty() {
             return Err(io::Error::new(
@@ -622,7 +905,7 @@ impl Drm {
         master(&self.fd, true)?;
         self.active = true;
         let result = (|| {
-            self.saved = snapshot(&self.fd)?;
+            self.saved = snapshot(&self.fd, self.cursor_snapshot_supported)?;
             self.refresh(true)
         })();
         if result.is_err() {
@@ -693,7 +976,7 @@ impl Drm {
             .map(|&(connector, crtc, mode)| Output::new(connector, crtc, mode))
             .collect();
         // Capture rollback state independently of the desktop snapshot.
-        let current = snapshot(&self.fd)?;
+        let mut current = snapshot(&self.fd, self.cursor_snapshot_supported)?;
         let mut changed = Vec::new();
         let result = (|| {
             for output in &mut added {
@@ -706,6 +989,7 @@ impl Drm {
                 .chain(&added)
             {
                 if let Some(previous) = current
+                    .outputs
                     .iter()
                     .find(|saved| saved.connectors.contains(&output.connector))
                 {
@@ -715,6 +999,17 @@ impl Drm {
                 }
                 if !changed.contains(&output.crtc) {
                     changed.push(output.crtc);
+                }
+                for cursor in current
+                    .cursors
+                    .iter()
+                    .filter(|cursor| cursor.plane.crtc == output.crtc)
+                {
+                    cursor.plane.hide(&self.fd)?;
+                    io::log(format_args!(
+                        "flt: hid inherited DRM cursor on CRTC {}",
+                        output.crtc
+                    ));
                 }
                 output.activate(&self.fd)?;
             }
@@ -726,12 +1021,14 @@ impl Drm {
             }
         }
         if let Err(error) = result {
-            restore(&self.fd, &current, &changed);
+            restore(&self.fd, &mut current, &changed);
+            current.release_cursor_backing(&self.fd);
             for output in &mut added {
                 output.free(&self.fd);
             }
             return Err(error);
         }
+        current.release_cursor_backing(&self.fd);
         self.outputs.retain_mut(|output| {
             if plans.contains(&key(output)) {
                 return true;
@@ -758,8 +1055,9 @@ impl Drm {
 
     pub fn pause(&mut self) {
         if self.active {
-            restore(&self.fd, &self.saved, &self.touched);
-            self.saved.clear();
+            restore(&self.fd, &mut self.saved, &self.touched);
+            self.saved.release_cursor_backing(&self.fd);
+            self.saved = SavedState::default();
             self.touched.clear();
             let _ = master(&self.fd, false);
             self.active = false;
@@ -811,7 +1109,7 @@ impl Drm {
     }
 }
 
-fn snapshot(fd: &File) -> io::Result<Vec<SavedOutput>> {
+fn snapshot(fd: &File, capture_cursors: bool) -> io::Result<SavedState> {
     let (crtcs, connectors) = resources(fd)?;
     let mut routes = Vec::new();
     for id in connectors {
@@ -820,7 +1118,7 @@ fn snapshot(fd: &File) -> io::Result<Vec<SavedOutput>> {
             routes.push((id, encoder(fd, current.encoder)?.crtc));
         }
     }
-    crtcs
+    let outputs = crtcs
         .into_iter()
         .map(|id| {
             let crtc = current_crtc(fd, id)?;
@@ -830,11 +1128,18 @@ fn snapshot(fd: &File) -> io::Result<Vec<SavedOutput>> {
                 .collect();
             Ok(SavedOutput { crtc, connectors })
         })
-        .collect()
+        .collect::<io::Result<_>>()?;
+    let cursors = if capture_cursors {
+        cursor_snapshot(fd)?
+    } else {
+        Vec::new()
+    };
+    Ok(SavedState { outputs, cursors })
 }
 
-fn restore(fd: &File, saved: &[SavedOutput], touched: &[u32]) {
+fn restore(fd: &File, saved: &mut SavedState, touched: &[u32]) {
     for output in saved
+        .outputs
         .iter()
         .rev()
         .filter(|output| touched.contains(&output.crtc.id))
@@ -860,6 +1165,23 @@ fn restore(fd: &File, saved: &[SavedOutput], touched: &[u32]) {
             }
             if let Err(error) = request(fd, 0xa2, &mut crtc) {
                 io::log(format_args!("flt: could not restore DRM output: {error}"));
+            } else if crtc.mode_valid != 0 {
+                for cursor in saved
+                    .cursors
+                    .iter_mut()
+                    .filter(|cursor| cursor.plane.crtc == crtc.id)
+                {
+                    if let Err(error) = cursor.restore(fd) {
+                        io::log(format_args!(
+                            "flt: could not restore DRM cursor plane: {error}"
+                        ));
+                    } else {
+                        io::log(format_args!(
+                            "flt: restored inherited DRM cursor on CRTC {}",
+                            crtc.id
+                        ));
+                    }
+                }
             }
         } else if let Err(error) = request(fd, 0xa2, &mut crtc) {
             io::log(format_args!("flt: could not disable DRM output: {error}"));
@@ -892,6 +1214,12 @@ mod tests {
         assert_eq!(size_of::<Crtc>(), 104);
         assert_eq!(size_of::<Encoder>(), 20);
         assert_eq!(size_of::<DumbBuffer>(), 32);
+        assert_eq!(size_of::<PlaneResources>(), 16);
+        assert_eq!(size_of::<PlaneInfo>(), 32);
+        assert_eq!(size_of::<ObjectProperties>(), 32);
+        assert_eq!(size_of::<Property>(), 64);
+        assert_eq!(size_of::<CursorPlane>(), 48);
+        assert_eq!(size_of::<Framebuffer>(), 104);
     }
 
     #[test]
