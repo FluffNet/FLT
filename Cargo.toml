@@ -1,0 +1,8 @@
+[package]
+name = "flt"
+version = "0.1.0"
+edition = "2024"
+description = "Fluff Linux Terminal, a native Linux virtual console"
+publish = false
+
+[dependencies]

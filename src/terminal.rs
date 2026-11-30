@@ -1,0 +1,588 @@
+use std::collections::VecDeque;
+
+const HISTORY: usize = 4096;
+pub const PALETTE: [u32; 16] = [
+    0x000000, 0xb40000, 0x00a000, 0xb57800, 0x3b69c6, 0xb000b0, 0x00a0a0, 0xdadada, 0x606060,
+    0xff3b30, 0x55d82c, 0xeac34b, 0x83aaff, 0xf06df0, 0x3cdddd, 0xffffff,
+];
+const DEFAULT_FG: u32 = PALETTE[7];
+const DEFAULT_BG: u32 = PALETTE[0];
+
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+}
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: DEFAULT_FG,
+            bg: DEFAULT_BG,
+            bold: false,
+        }
+    }
+}
+
+struct Screen {
+    rows: Vec<Vec<Cell>>,
+    x: usize,
+    y: usize,
+    saved: (usize, usize),
+    top: usize,
+    bottom: usize,
+    wrapped: bool,
+}
+impl Screen {
+    fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            rows: vec![vec![Cell::default(); cols]; rows],
+            x: 0,
+            y: 0,
+            saved: (0, 0),
+            top: 0,
+            bottom: rows - 1,
+            wrapped: false,
+        }
+    }
+}
+
+enum Parser {
+    Text,
+    Escape,
+    Charset,
+    Csi(Vec<u8>),
+    String { escape: bool },
+}
+
+pub struct Terminal {
+    pub cols: usize,
+    pub rows: usize,
+    screen: Screen,
+    primary: Option<Screen>,
+    history: VecDeque<Vec<Cell>>,
+    offset: usize,
+    parser: Parser,
+    utf8: [u8; 4],
+    utf8_len: usize,
+    utf8_expected: usize,
+    style: Cell,
+    inverse: bool,
+    pub cursor: bool,
+    pub bracketed_paste: bool,
+    pub application_cursor: bool,
+    pub autowrap: bool,
+    pub selection: Option<(usize, usize)>,
+}
+
+impl Terminal {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        assert!(cols > 0 && rows > 0);
+        Self {
+            cols,
+            rows,
+            screen: Screen::new(cols, rows),
+            primary: None,
+            history: VecDeque::new(),
+            offset: 0,
+            parser: Parser::Text,
+            utf8: [0; 4],
+            utf8_len: 0,
+            utf8_expected: 0,
+            style: Cell::default(),
+            inverse: false,
+            cursor: true,
+            bracketed_paste: false,
+            application_cursor: false,
+            autowrap: true,
+            selection: None,
+        }
+    }
+
+    pub fn viewport_row(&self, y: usize) -> &[Cell] {
+        let row = self.history.len() - self.offset + y;
+        if self.offset > 0 && row < self.history.len() {
+            &self.history[row]
+        } else if self.offset > 0 {
+            &self.screen.rows[row - self.history.len()]
+        } else {
+            &self.screen.rows[y]
+        }
+    }
+
+    pub fn cursor_position(&self) -> Option<usize> {
+        (self.cursor && self.offset == 0).then_some(self.screen.y * self.cols + self.screen.x)
+    }
+
+    pub fn scroll_view(&mut self, amount: isize) {
+        if self.primary.is_none() {
+            self.offset = self
+                .offset
+                .saturating_add_signed(amount)
+                .min(self.history.len());
+            self.selection = None;
+        }
+    }
+
+    pub fn follow_output(&mut self) {
+        self.offset = 0;
+        self.selection = None;
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        self.selection.map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    pub fn selected(&self, cell: usize) -> bool {
+        self.selection_range()
+            .is_some_and(|(a, b)| (a..=b).contains(&cell))
+    }
+
+    // Iterate twice when copying: first measure, then write directly to protected memory.
+    pub fn selection_chars(&self, mut visit: impl FnMut(char)) {
+        let Some((start, end)) = self.selection_range() else {
+            return;
+        };
+        for y in (start / self.cols)..=(end / self.cols) {
+            let from = if y == start / self.cols {
+                start % self.cols
+            } else {
+                0
+            };
+            let to = if y == end / self.cols {
+                end % self.cols + 1
+            } else {
+                self.cols
+            };
+            let row = &self.viewport_row(y)[from..to];
+            let len = row
+                .iter()
+                .rposition(|cell| cell.ch != ' ')
+                .map_or(0, |i| i + 1);
+            for cell in &row[..len] {
+                visit(cell.ch);
+            }
+            if y != end / self.cols {
+                visit('\n');
+            }
+        }
+    }
+
+    fn blank(&self) -> Cell {
+        let mut cell = self.style;
+        if self.inverse {
+            std::mem::swap(&mut cell.fg, &mut cell.bg);
+        }
+        cell
+    }
+
+    fn shift_up(&mut self, start: usize, end: usize, count: usize, keep: bool) {
+        let count = count.min(end - start + 1);
+        let blank = self.blank();
+        for _ in 0..count {
+            let mut row = self.screen.rows.remove(start);
+            if keep && self.primary.is_none() && start == 0 && end == self.rows - 1 {
+                if self.history.len() >= HISTORY {
+                    self.history.pop_front();
+                }
+                self.history.push_back(row);
+                if self.offset > 0 {
+                    self.offset = (self.offset + 1).min(self.history.len());
+                }
+                row = vec![blank; self.cols];
+            } else {
+                row.fill(blank);
+            }
+            self.screen.rows.insert(end, row);
+        }
+    }
+
+    fn shift_down(&mut self, start: usize, end: usize, count: usize) {
+        let blank = self.blank();
+        for _ in 0..count.min(end - start + 1) {
+            let mut row = self.screen.rows.remove(end);
+            row.fill(blank);
+            self.screen.rows.insert(start, row);
+        }
+    }
+
+    fn newline(&mut self) {
+        if self.screen.y == self.screen.bottom {
+            self.shift_up(self.screen.top, self.screen.bottom, 1, true);
+        } else {
+            self.screen.y = (self.screen.y + 1).min(self.rows - 1);
+        }
+        self.screen.wrapped = false;
+    }
+
+    fn print(&mut self, ch: char) {
+        if self.screen.wrapped {
+            self.screen.x = 0;
+            self.newline();
+        }
+        let mut cell = self.blank();
+        cell.ch = ch;
+        self.screen.rows[self.screen.y][self.screen.x] = cell;
+        if self.screen.x + 1 == self.cols {
+            self.screen.wrapped = self.autowrap;
+        } else {
+            self.screen.x += 1;
+        }
+    }
+
+    pub fn feed(&mut self, input: &[u8], mut reply: impl FnMut(&[u8])) {
+        if input.is_empty() {
+            return;
+        }
+        self.selection = None;
+        for &byte in input {
+            if self.utf8_len > 0 {
+                if byte & 0xc0 == 0x80 {
+                    self.utf8[self.utf8_len] = byte;
+                    self.utf8_len += 1;
+                    if self.utf8_len == self.utf8_expected {
+                        let ch = std::str::from_utf8(&self.utf8[..self.utf8_len])
+                            .ok()
+                            .and_then(|text| text.chars().next())
+                            .unwrap_or('\u{fffd}');
+                        self.utf8_len = 0;
+                        self.print(ch);
+                    }
+                    continue;
+                }
+                self.utf8_len = 0;
+                self.print('\u{fffd}');
+            }
+            let mode = std::mem::replace(&mut self.parser, Parser::Text);
+            if matches!(byte, 0x18 | 0x1a) {
+                continue;
+            }
+            self.parser = match mode {
+                Parser::Text => self.text(byte),
+                Parser::Escape => match byte {
+                    b'[' => Parser::Csi(Vec::new()),
+                    b']' | b'P' | b'^' | b'_' | b'X' => Parser::String { escape: false },
+                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => Parser::Charset,
+                    _ => {
+                        self.escape(byte);
+                        Parser::Text
+                    }
+                },
+                Parser::Charset => Parser::Text,
+                Parser::String { escape } => {
+                    if byte == 7 || escape && byte == b'\\' {
+                        Parser::Text
+                    } else {
+                        Parser::String {
+                            escape: byte == 0x1b,
+                        }
+                    }
+                }
+                Parser::Csi(mut params) => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        self.csi(byte, &params, &mut reply);
+                        Parser::Text
+                    } else if byte == 0x1b {
+                        Parser::Escape
+                    } else if params.len() < 128 && (0x20..=0x3f).contains(&byte) {
+                        params.push(byte);
+                        Parser::Csi(params)
+                    } else {
+                        Parser::Text
+                    }
+                }
+            };
+        }
+    }
+
+    fn text(&mut self, byte: u8) -> Parser {
+        match byte {
+            0x1b => return Parser::Escape,
+            8 => {
+                self.screen.x = self.screen.x.saturating_sub(1);
+                self.screen.wrapped = false;
+            }
+            9 => {
+                self.screen.x = ((self.screen.x / 8 + 1) * 8).min(self.cols - 1);
+            }
+            10..=12 => self.newline(),
+            13 => {
+                self.screen.x = 0;
+                self.screen.wrapped = false;
+            }
+            0x20..=0x7e => self.print(byte as char),
+            0xc2..=0xf4 => {
+                self.utf8[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = if byte < 0xe0 {
+                    2
+                } else if byte < 0xf0 {
+                    3
+                } else {
+                    4
+                };
+            }
+            0x80..=0xff => self.print('\u{fffd}'),
+            _ => {}
+        }
+        Parser::Text
+    }
+
+    fn escape(&mut self, command: u8) {
+        match command {
+            b'7' => self.screen.saved = (self.screen.x, self.screen.y),
+            b'8' => (self.screen.x, self.screen.y) = self.screen.saved,
+            b'D' => self.newline(),
+            b'E' => {
+                self.screen.x = 0;
+                self.newline();
+            }
+            b'M' => {
+                if self.screen.y == self.screen.top {
+                    self.shift_down(self.screen.top, self.screen.bottom, 1);
+                } else {
+                    self.screen.y = self.screen.y.saturating_sub(1);
+                }
+            }
+            b'c' => *self = Self::new(self.cols, self.rows),
+            _ => {}
+        }
+    }
+
+    fn csi(&mut self, command: u8, params: &[u8], reply: &mut impl FnMut(&[u8])) {
+        let private = params.first() == Some(&b'?');
+        let params = if private { &params[1..] } else { params };
+        if params
+            .iter()
+            .any(|byte| !matches!(byte, b'0'..=b'9' | b';' | b':'))
+        {
+            return;
+        }
+        let args: Vec<usize> = params
+            .split(|byte| matches!(byte, b';' | b':'))
+            .map(|arg| {
+                std::str::from_utf8(arg)
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0) as usize
+            })
+            .collect();
+        let n = args[0].max(1);
+        let (x, y) = (self.screen.x, self.screen.y);
+        if private {
+            if matches!(command, b'h' | b'l') {
+                let enable = command == b'h';
+                for mode in args {
+                    match mode {
+                        1 => self.application_cursor = enable,
+                        7 => self.autowrap = enable,
+                        25 => self.cursor = enable,
+                        47 | 1047 | 1049 if enable && self.primary.is_none() => {
+                            self.primary = Some(std::mem::replace(
+                                &mut self.screen,
+                                Screen::new(self.cols, self.rows),
+                            ));
+                            self.offset = 0;
+                        }
+                        47 | 1047 | 1049 if !enable => {
+                            if let Some(screen) = self.primary.take() {
+                                self.screen = screen;
+                            }
+                        }
+                        2004 => self.bracketed_paste = enable,
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+        let blank = self.blank();
+        if matches!(command, b'A'..=b'H' | b'`' | b'd' | b'f' | b'u') {
+            self.screen.wrapped = false;
+        }
+        match command {
+            b'A' => self.screen.y = y.saturating_sub(n),
+            b'B' | b'e' => self.screen.y = (y + n).min(self.rows - 1),
+            b'C' | b'a' => self.screen.x = (x + n).min(self.cols - 1),
+            b'D' => self.screen.x = x.saturating_sub(n),
+            b'E' => {
+                self.screen.x = 0;
+                self.screen.y = (y + n).min(self.rows - 1);
+            }
+            b'F' => {
+                self.screen.x = 0;
+                self.screen.y = y.saturating_sub(n);
+            }
+            b'G' | b'`' => self.screen.x = (n - 1).min(self.cols - 1),
+            b'd' => self.screen.y = (n - 1).min(self.rows - 1),
+            b'H' | b'f' => {
+                self.screen.y = (n - 1).min(self.rows - 1);
+                self.screen.x = args
+                    .get(1)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .min(self.cols - 1);
+            }
+            b'J' => match args[0] {
+                0 => {
+                    self.screen.rows[y][x..].fill(blank);
+                    for row in &mut self.screen.rows[y + 1..] {
+                        row.fill(blank);
+                    }
+                }
+                1 => {
+                    self.screen.rows[y][..=x].fill(blank);
+                    for row in &mut self.screen.rows[..y] {
+                        row.fill(blank);
+                    }
+                }
+                2 => self.screen.rows.iter_mut().for_each(|row| row.fill(blank)),
+                3 => {
+                    self.history.clear();
+                    self.offset = 0;
+                }
+                _ => {}
+            },
+            b'K' => match args[0] {
+                0 => self.screen.rows[y][x..].fill(blank),
+                1 => self.screen.rows[y][..=x].fill(blank),
+                2 => self.screen.rows[y].fill(blank),
+                _ => {}
+            },
+            b'@' | b'P' | b'X' => {
+                let row = &mut self.screen.rows[y][x..];
+                let count = n.min(row.len());
+                match command {
+                    b'@' => {
+                        row.rotate_right(count);
+                        row[..count].fill(blank);
+                    }
+                    b'P' => {
+                        row.rotate_left(count);
+                        let end = row.len();
+                        row[end - count..].fill(blank);
+                    }
+                    _ => row[..count].fill(blank),
+                }
+            }
+            b'L' if (self.screen.top..=self.screen.bottom).contains(&y) => {
+                self.shift_down(y, self.screen.bottom, n)
+            }
+            b'M' if (self.screen.top..=self.screen.bottom).contains(&y) => {
+                self.shift_up(y, self.screen.bottom, n, false)
+            }
+            b'S' => self.shift_up(self.screen.top, self.screen.bottom, n, true),
+            b'T' => self.shift_down(self.screen.top, self.screen.bottom, n),
+            b'm' => self.sgr(&args),
+            b'r' => {
+                let bottom = args
+                    .get(1)
+                    .copied()
+                    .filter(|v| *v > 0)
+                    .unwrap_or(self.rows)
+                    .min(self.rows);
+                if n < bottom {
+                    self.screen.top = n - 1;
+                    self.screen.bottom = bottom - 1;
+                    self.screen.x = 0;
+                    self.screen.y = 0;
+                }
+            }
+            b's' => self.screen.saved = (x, y),
+            b'u' => (self.screen.x, self.screen.y) = self.screen.saved,
+            b'n' if args[0] == 5 => reply(b"\x1b[0n"),
+            b'n' if args[0] == 6 => reply(format!("\x1b[{};{}R", y + 1, x + 1).as_bytes()),
+            b'c' => reply(b"\x1b[?1;2c"),
+            _ => {}
+        }
+    }
+
+    fn sgr(&mut self, args: &[usize]) {
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                0 => {
+                    self.style = Cell::default();
+                    self.inverse = false;
+                }
+                1 => self.style.bold = true,
+                22 => self.style.bold = false,
+                7 => self.inverse = true,
+                27 => self.inverse = false,
+                30..=37 => self.style.fg = PALETTE[args[i] - 30],
+                40..=47 => self.style.bg = PALETTE[args[i] - 40],
+                90..=97 => self.style.fg = PALETTE[args[i] - 90 + 8],
+                100..=107 => self.style.bg = PALETTE[args[i] - 100 + 8],
+                39 => self.style.fg = DEFAULT_FG,
+                49 => self.style.bg = DEFAULT_BG,
+                38 | 48 => {
+                    let foreground = args[i] == 38;
+                    let color = match args.get(i + 1) {
+                        Some(2) if i + 4 < args.len() => {
+                            let r = args[i + 2].min(255) as u32;
+                            let g = args[i + 3].min(255) as u32;
+                            let b = args[i + 4].min(255) as u32;
+                            i += 4;
+                            Some(r << 16 | g << 8 | b)
+                        }
+                        Some(5) if i + 2 < args.len() => {
+                            i += 2;
+                            Some(indexed_color(args[i].min(255)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(color) = color {
+                        if foreground {
+                            self.style.fg = color;
+                        } else {
+                            self.style.bg = color;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn indexed_color(index: usize) -> u32 {
+    match index {
+        0..=15 => PALETTE[index],
+        16..=231 => {
+            const LEVELS: [u32; 6] = [0, 95, 135, 175, 215, 255];
+            let n = index - 16;
+            LEVELS[n / 36] << 16 | LEVELS[n / 6 % 6] << 8 | LEVELS[n % 6]
+        }
+        _ => ((index as u32 - 232) * 10 + 8) * 0x010101,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truecolor_and_alternate_screen() {
+        let mut terminal = Terminal::new(8, 3);
+        terminal.feed(b"\x1b[38;2;27;27;27mA\x1b[?1049hB", |_| {});
+        assert_eq!(terminal.viewport_row(0)[0].ch, 'B');
+        terminal.feed(b"\x1b[?1049l", |_| {});
+        assert_eq!(terminal.viewport_row(0)[0].ch, 'A');
+        assert_eq!(terminal.viewport_row(0)[0].fg, 0x1b1b1b);
+    }
+
+    #[test]
+    fn scrollback_and_multiline_selection() {
+        let mut terminal = Terminal::new(5, 2);
+        terminal.feed(b"one\r\ntwo\r\nthree", |_| {});
+        terminal.scroll_view(1);
+        terminal.selection = Some((0, 9));
+        let mut selection = String::new();
+        terminal.selection_chars(|ch| selection.push(ch));
+        assert_eq!(selection, "one\ntwo");
+    }
+}
